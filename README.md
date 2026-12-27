@@ -81,14 +81,23 @@ Copia `.env.example` para `.env` e ajusta:
 - `PUBLIC_BASE_URL` — URL público da API, necessário atrás de um proxy HTTPS para gerar URLs corretas de imagens
 - `CORS_ORIGIN` — origem permitida para pedidos do browser (em produção: domínio da app web)
 - `OTP_SECRET` — **obrigatório em produção**: segredo usado para assinar OTP e sessões (gera um valor aleatório longo)
-- `BREVO_API_KEY`, `BREVO_SMS_SENDER` — gateway de SMS via Brevo (API transacional v3; remetente registado na Brevo, até 11 caracteres sem espaços, por defeito `ABoleia`)
+- `KAMBASMS_API_KEY` — gateway de SMS via KambaSMS (Angola; Unitel/Movicel/Africell; chaves `kamba_test_...` são sandbox). Recomendado: 3 SMS grátis após aprovação do Sender ID
+- `EASYSENDSMS_API_KEY`, `EASYSENDSMS_SENDER` — gateway de SMS via EasySendSMS (15 créditos grátis no registo; remetente até 11 caracteres, por defeito `ABoleia`)
+- `BREVO_API_KEY`, `BREVO_SMS_SENDER` — gateway de SMS via Brevo (API transacional v3; exige comprar créditos SMS na Brevo; remetente até 11 caracteres, por defeito `ABoleia`)
 - `SMS_WEBHOOK_URL`, `SMS_WEBHOOK_TOKEN` — gateway de SMS genérico: recebe `POST { "to": "+2449...", "message": "..." }` e devolve 2xx. Sem nenhum gateway, os OTP aparecem no log (apenas desenvolvimento)
 - `NOMINATIM_USER_AGENT` — identificação exigida pela política de uso do Nominatim (OpenStreetMap)
 - `NODE_USE_ENV_PROXY=1` + `HTTPS_PROXY` — apenas se a máquina precisar de um proxy para sair para a internet
 
 ### Gateway SMS
 
-Podes usar um webhook próprio (`SMS_WEBHOOK_URL` + `SMS_WEBHOOK_TOKEN`) ou a integração direta Brevo (`BREVO_API_KEY` + `BREVO_SMS_SENDER`). O código OTP nunca é devolvido pela API. Sem gateway, o OTP só aparece nos logs em desenvolvimento; em produção, o envio falha sem registar o código.
+Gateways suportados (o primeiro configurado ganha, por esta ordem):
+
+- **KambaSMS** (`KAMBASMS_API_KEY`) — focado em Angola. Registo em https://www.kambasms.ao/register; inclui 3 SMS grátis após aprovação do Sender ID e sandbox grátis com chaves `kamba_test_...`.
+- **EasySendSMS** (`EASYSENDSMS_API_KEY` + `EASYSENDSMS_SENDER`) — 15 créditos grátis no registo em https://www.easysendsms.com/register.
+- **Brevo** (`BREVO_API_KEY` + `BREVO_SMS_SENDER`) — API transacional v3; a Brevo não oferece SMS grátis (é preciso comprar créditos SMS).
+- **Webhook próprio** (`SMS_WEBHOOK_URL` + `SMS_WEBHOOK_TOKEN`) — recebe `POST { "to": "...", "message": "..." }`.
+
+O código OTP nunca é devolvido pela API. Sem gateway, o OTP só aparece nos logs em desenvolvimento; em produção, o envio falha sem registar o código.
 
 ## Como funciona (resumo técnico)
 
