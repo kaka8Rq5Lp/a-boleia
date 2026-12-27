@@ -64,32 +64,54 @@ export function HomeScreen({
       />
       <ScrollView contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
         <View style={styles.hero}>
-          <View style={styles.heroGlow} />
-          <Text style={styles.heroEyebrow}>BOLEIA PARTILHADA · LUANDA</Text>
-          <Text style={styles.heroTitle}>Para onde vais?</Text>
-          <Text style={styles.heroSubtitle}>
-            Encontra um lugar livre numa rota que já passa por ti.
-          </Text>
+          <View style={styles.heroTopRow}>
+            <Text style={styles.heroEyebrow}>BOLEIAS EM ANGOLA</Text>
+            <View style={styles.livePill}>
+              <View style={styles.liveDot} />
+              <Text style={styles.liveText}>Viagens reais</Text>
+            </View>
+          </View>
+          <Text style={styles.heroTitle}>Vamos a caminho?</Text>
+          <Text style={styles.heroSubtitle}>Encontra uma boleia que combina com o teu percurso.</Text>
         </View>
 
         <View style={styles.searchCard}>
-          <Text style={styles.cardTitle}>Procurar boleia</Text>
-          <TextInputField
-            label="Origem"
-            value={filters.origin}
-            onChangeText={(text) => update({ origin: text })}
-            placeholder="Ex: Viana"
-            autoCapitalize="words"
-            returnKeyType="next"
-          />
-          <TextInputField
-            label="Destino"
-            value={filters.destination}
-            onChangeText={(text) => update({ destination: text })}
-            placeholder="Ex: Mutamba"
-            autoCapitalize="words"
-            returnKeyType="next"
-          />
+          <View style={styles.cardHeading}>
+            <View style={styles.cardHeadingCopy}>
+              <Text style={styles.cardTitle}>Para onde vais?</Text>
+              <Text style={styles.cardSubtitle}>Escolhe a origem e o destino</Text>
+            </View>
+            <View style={styles.headingIcon}>
+              <Text style={styles.headingIconText}>↗</Text>
+            </View>
+          </View>
+          <View style={styles.routeFields}>
+            <View style={styles.routeRail}>
+              <View style={styles.originDot} />
+              <View style={styles.routeLine} />
+              <View style={styles.destinationDot} />
+            </View>
+            <View style={styles.routeInputs}>
+              <TextInputField
+                label="Partida"
+                value={filters.origin}
+                onChangeText={(text) => update({ origin: text })}
+                placeholder="Ex: Viana"
+                autoCapitalize="words"
+                returnKeyType="next"
+                containerStyle={styles.routeInput}
+              />
+              <TextInputField
+                label="Destino"
+                value={filters.destination}
+                onChangeText={(text) => update({ destination: text })}
+                placeholder="Ex: Mutamba"
+                autoCapitalize="words"
+                returnKeyType="next"
+                containerStyle={styles.routeInput}
+              />
+            </View>
+          </View>
           <View style={styles.rowFields}>
             <TextInputField
               label="Data (opcional)"
@@ -109,7 +131,7 @@ export function HomeScreen({
             />
           </View>
           <Text style={styles.fieldsHint}>
-            Deixa a data ou a hora em branco para ver todas as boleias. A hora mostra partidas a partir desse horário.
+            Data e hora são opcionais. Deixa em branco para ver todas as opções.
           </Text>
           <SeatsStepper
             value={filters.seats}
@@ -119,7 +141,7 @@ export function HomeScreen({
             label="Lugares"
             hint="Quantos lugares precisas"
           />
-          <PrimaryButton label="Procurar" icon="⌕" onPress={() => onSearch(filters)} />
+          <PrimaryButton label="Encontrar boleia" icon="⌕" onPress={() => onSearch(filters)} />
         </View>
 
         <View style={styles.quickRow}>
@@ -190,7 +212,7 @@ export function HomeScreen({
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: theme.colors.background },
-  page: { padding: theme.spacing.xl, paddingBottom: theme.spacing.xxxl, width: "100%", maxWidth: theme.sizes.screenMaxWidth, alignSelf: "center" },
+  page: { paddingHorizontal: theme.spacing.lg, paddingTop: theme.spacing.lg, paddingBottom: theme.spacing.xxxl, width: "100%", maxWidth: theme.sizes.screenMaxWidth, alignSelf: "center" },
   chatButton: {
     flexDirection: "row",
     alignItems: "center",
@@ -214,36 +236,46 @@ const styles = StyleSheet.create({
   },
   chatBadgeText: { fontSize: 10, fontWeight: "800", color: theme.colors.onPrimary },
   hero: {
-    backgroundColor: theme.colors.primaryDark,
-    borderRadius: theme.radius.card,
-    padding: theme.spacing.xxl,
-    marginBottom: theme.spacing.lg,
-    overflow: "hidden",
+    paddingHorizontal: theme.spacing.xs,
+    paddingTop: theme.spacing.xs,
+    paddingBottom: theme.spacing.lg,
   },
-  heroGlow: {
-    position: "absolute",
-    width: 180,
-    height: 180,
-    borderRadius: 90,
-    backgroundColor: theme.colors.primary,
-    opacity: 0.22,
-    right: -60,
-    top: -70,
-  },
-  heroEyebrow: { ...theme.typography.caption, color: theme.colors.accent, marginBottom: theme.spacing.sm },
-  heroTitle: { ...theme.typography.display, color: theme.colors.onPrimary },
-  heroSubtitle: { ...theme.typography.body, color: theme.colors.primarySoft, marginTop: theme.spacing.sm, maxWidth: 320 },
+  heroTopRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: theme.spacing.md },
+  heroEyebrow: { ...theme.typography.caption, color: theme.colors.primary },
+  livePill: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: theme.spacing.sm, paddingVertical: theme.spacing.xs, borderRadius: theme.radius.pill, backgroundColor: theme.colors.card, borderWidth: 1, borderColor: theme.colors.border },
+  liveDot: { width: 7, height: 7, borderRadius: theme.radius.avatar, backgroundColor: theme.colors.primary },
+  liveText: { ...theme.typography.smallStrong, fontSize: 11, color: theme.colors.textMuted },
+  heroTitle: { ...theme.typography.display, fontSize: 28 },
+  heroSubtitle: { ...theme.typography.body, color: theme.colors.textMuted, marginTop: theme.spacing.xs, maxWidth: 320 },
   searchCard: {
     backgroundColor: theme.colors.card,
     borderRadius: theme.radius.card,
-    padding: theme.spacing.lg,
+    padding: theme.spacing.xl,
     marginBottom: theme.spacing.lg,
-    ...theme.shadows.card,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    shadowColor: theme.colors.primaryDark,
+    shadowOpacity: 0.05,
+    shadowRadius: 16,
+    shadowOffset: { width: 0, height: 5 },
+    elevation: 2,
   },
-  cardTitle: { ...theme.typography.section, marginBottom: theme.spacing.lg },
+  cardHeading: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: theme.spacing.lg },
+  cardHeadingCopy: { flex: 1 },
+  cardTitle: { ...theme.typography.section },
+  cardSubtitle: { ...theme.typography.small, marginTop: 2 },
+  headingIcon: { width: 42, height: 42, borderRadius: theme.radius.md, backgroundColor: theme.colors.primarySoft, alignItems: "center", justifyContent: "center" },
+  headingIconText: { fontSize: 24, lineHeight: 28, color: theme.colors.primary, fontWeight: "800" },
+  routeFields: { flexDirection: "row", gap: theme.spacing.md },
+  routeRail: { width: 16, alignItems: "center", paddingTop: 49, paddingBottom: 29 },
+  originDot: { width: 10, height: 10, borderRadius: theme.radius.avatar, borderWidth: 3, borderColor: theme.colors.primary, backgroundColor: theme.colors.card },
+  routeLine: { flex: 1, width: 2, backgroundColor: theme.colors.border, marginVertical: 4 },
+  destinationDot: { width: 10, height: 10, borderRadius: 3, backgroundColor: theme.colors.primaryDark },
+  routeInputs: { flex: 1 },
+  routeInput: { marginBottom: theme.spacing.md },
   rowFields: { flexDirection: "row", gap: theme.spacing.md },
-  flexField: { flex: 1 },
-  fieldsHint: { ...theme.typography.small, fontSize: 12, marginTop: -theme.spacing.sm, marginBottom: theme.spacing.lg },
+  flexField: { flex: 1, minWidth: 0 },
+  fieldsHint: { ...theme.typography.small, fontSize: 12, marginTop: -theme.spacing.sm, marginBottom: theme.spacing.md },
   quickRow: { flexDirection: "row", flexWrap: "wrap", gap: theme.spacing.md, marginBottom: theme.spacing.xl },
   quickCard: {
     flexGrow: 1,

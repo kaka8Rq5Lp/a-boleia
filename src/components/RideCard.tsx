@@ -69,15 +69,21 @@ export function RideCard({ ride, route, onPress, footer }: RideCardProps) {
         </View>
       </View>
 
-      <View style={styles.routeRow}>
-        <View style={styles.endpoint}>
-          <Text style={styles.endpointName} numberOfLines={1}>{route.origin.name}</Text>
-          <Text style={styles.endpointRole}>Origem</Text>
+      <View style={styles.routeBlock}>
+        <View style={styles.routeTrack}>
+          <View style={styles.originDot} />
+          <View style={styles.routeLine} />
+          <View style={styles.destinationDot} />
         </View>
-        <Text style={styles.arrow}>→</Text>
-        <View style={[styles.endpoint, styles.endpointRight]}>
-          <Text style={styles.endpointName} numberOfLines={1}>{route.destination.name}</Text>
-          <Text style={styles.endpointRole}>Destino</Text>
+        <View style={styles.routeEndpoints}>
+          <View style={styles.endpoint}>
+            <Text style={styles.endpointName} numberOfLines={1}>{route.origin.name}</Text>
+            <Text style={styles.endpointRole}>Partida</Text>
+          </View>
+          <View style={styles.endpoint}>
+            <Text style={styles.endpointName} numberOfLines={1}>{route.destination.name}</Text>
+            <Text style={styles.endpointRole}>Destino</Text>
+          </View>
         </View>
       </View>
 
@@ -118,7 +124,13 @@ const styles = StyleSheet.create({
     borderRadius: theme.radius.card,
     padding: theme.spacing.lg,
     marginBottom: theme.spacing.lg,
-    ...theme.shadows.card,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    shadowColor: theme.colors.primaryDark,
+    shadowOpacity: 0.045,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 5 },
+    elevation: 2,
   },
   pressed: { opacity: 0.88 },
   topRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start", gap: theme.spacing.sm },
@@ -146,12 +158,15 @@ const styles = StyleSheet.create({
   seatsTextFull: { color: theme.colors.textMuted },
   seatsTextCompleted: { color: theme.colors.primary },
   statusTerminatedText: { color: theme.colors.danger },
-  routeRow: { flexDirection: "row", alignItems: "center", marginTop: theme.spacing.lg, gap: theme.spacing.md },
-  endpoint: { flex: 1 },
-  endpointRight: { alignItems: "flex-end" },
+  routeBlock: { flexDirection: "row", alignItems: "stretch", marginTop: theme.spacing.lg, gap: theme.spacing.md },
+  routeTrack: { width: 14, alignItems: "center", paddingTop: 5, paddingBottom: 5 },
+  originDot: { width: 10, height: 10, borderRadius: theme.radius.avatar, borderWidth: 3, borderColor: theme.colors.primary, backgroundColor: theme.colors.card },
+  routeLine: { flex: 1, width: 2, minHeight: 18, backgroundColor: theme.colors.border, marginVertical: 4 },
+  destinationDot: { width: 10, height: 10, borderRadius: 3, backgroundColor: theme.colors.primaryDark },
+  routeEndpoints: { flex: 1, gap: theme.spacing.md },
+  endpoint: { minHeight: 39, justifyContent: "center" },
   endpointName: { ...theme.typography.section, fontSize: 17 },
-  endpointRole: { ...theme.typography.caption, marginTop: 2 },
-  arrow: { fontSize: 22, color: theme.colors.primary, fontWeight: "800" },
+  endpointRole: { ...theme.typography.caption, marginTop: 1 },
   stopsRow: { flexDirection: "row", alignItems: "flex-start", marginTop: theme.spacing.md, gap: theme.spacing.sm },
   stopsIcon: { fontSize: 8, color: theme.colors.accent, marginTop: 5 },
   stopsText: { ...theme.typography.small, flex: 1 },

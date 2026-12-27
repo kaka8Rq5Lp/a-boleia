@@ -27,6 +27,7 @@ export function BottomTabBar({ activeTab, onChange }: BottomTabBarProps) {
     <View style={styles.bar}>
       {TABS.map((tab) => {
         const active = tab.id === activeTab;
+        const isPublish = tab.id === "publish";
         return (
           <Pressable
             key={tab.id}
@@ -35,10 +36,12 @@ export function BottomTabBar({ activeTab, onChange }: BottomTabBarProps) {
             aria-selected={active}
             accessibilityLabel={tab.label}
             onPress={() => onChange(tab.id)}
-            style={({ pressed }) => [styles.item, active && styles.itemActive, pressed && styles.pressed]}
+            style={({ pressed }) => [styles.item, isPublish && styles.publishItem, pressed && styles.pressed]}
           >
-            <Text style={[styles.symbol, active && styles.symbolActive]}>{tab.symbol}</Text>
-            <Text style={[styles.label, active && styles.labelActive]}>{tab.label}</Text>
+            <View style={[styles.iconWrap, isPublish && styles.publishIconWrap, active && !isPublish && styles.iconWrapActive]}>
+              <Text style={[styles.symbol, active && styles.symbolActive, isPublish && styles.publishSymbol]}>{tab.symbol}</Text>
+            </View>
+            <Text style={[styles.label, active && styles.labelActive, isPublish && styles.publishLabel]}>{tab.label}</Text>
           </Pressable>
         );
       })}
@@ -48,11 +51,13 @@ export function BottomTabBar({ activeTab, onChange }: BottomTabBarProps) {
 
 const styles = StyleSheet.create({
   bar: {
-    height: theme.sizes.tabBarHeight,
+    minHeight: theme.sizes.tabBarHeight + 4,
     flexDirection: "row",
-    alignItems: "center",
+    alignItems: "flex-start",
     justifyContent: "space-around",
-    paddingHorizontal: theme.spacing.md,
+    paddingHorizontal: theme.spacing.sm,
+    paddingTop: theme.spacing.sm,
+    paddingBottom: theme.spacing.xs,
     backgroundColor: theme.colors.card,
     borderTopWidth: 1,
     borderTopColor: theme.colors.border,
@@ -62,14 +67,18 @@ const styles = StyleSheet.create({
     maxWidth: 110,
     alignItems: "center",
     justifyContent: "center",
-    paddingVertical: theme.spacing.sm,
-    borderRadius: theme.radius.button,
-    gap: 2,
+    paddingVertical: theme.spacing.xs,
+    gap: 3,
   },
-  itemActive: { backgroundColor: theme.colors.primarySoft },
+  publishItem: { transform: [{ translateY: -8 }] },
   pressed: { opacity: 0.7 },
-  symbol: { fontSize: 20, lineHeight: 22, color: theme.colors.textMuted, fontWeight: "700" },
+  iconWrap: { width: 40, height: 34, borderRadius: theme.radius.pill, alignItems: "center", justifyContent: "center" },
+  iconWrapActive: { backgroundColor: theme.colors.primarySoft },
+  publishIconWrap: { width: 50, height: 50, borderRadius: theme.radius.avatar, backgroundColor: theme.colors.primary, marginBottom: 1, ...theme.shadows.button },
+  symbol: { fontSize: 22, lineHeight: 26, color: theme.colors.textMuted, fontWeight: "700" },
   symbolActive: { color: theme.colors.primary },
-  label: { fontSize: 11, fontWeight: "700", color: theme.colors.textMuted },
+  publishSymbol: { fontSize: 27, lineHeight: 30, color: theme.colors.onPrimary },
+  label: { fontSize: 11, lineHeight: 15, fontWeight: "700", color: theme.colors.textMuted },
   labelActive: { color: theme.colors.primary },
+  publishLabel: { color: theme.colors.primaryDark, fontWeight: "800" },
 });
