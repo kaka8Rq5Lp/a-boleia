@@ -1,0 +1,14 @@
+node_modules/
+dist/
+web-build/
+.expo/
+*.tsbuildinfo
+
+# Dados locais do servidor (nunca commitar)
+data/
+uploads/
+*.log
+
+# Ambientes
+.env
+server/.env

@@ -1,0 +1,798 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { createApp } from "../app.mjs";
+import { openDb } from "../db.mjs";
+import { AppError } from "../errors.mjs";
+import { createUploads } from "../uploads.mjs";
+import { angolaDateInput, angolaIso } from "../../src/format.ts";
+
+const PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=";
+
+const PLACES = {
+  viana: { lat: -8.903, lng: 13.374 },
+  estalagem: { lat: -8.885, lng: 13.335 },
+  mutamba: { lat: -8.814, lng: 13.23 },
+  cazenga: { lat: -8.827, lng: 13.295 },
+  talatona: { lat: -8.915, lng: 13.185 },
+};
+
+function createStubGeo() {
+  return {
+    async geocode(rawName) {
+      const name = String(rawName).trim();
+      const point = PLACES[name.toLowerCase()];
+      if (!point) {
+        throw new AppError(422, `Não encontrámos "${name}" em Angola.`, "place_not_found");
+      }
+      return { name, lat: point.lat, lng: point.lng };
+    },
+    async route(points) {
+      return {
+        distance_km: 18.5 + (points.length - 2) * 2,
+        duration_min: 42,
+        polyline: "stub_osrm_polyline",
+      };
+    },
+  };
+}
+
+function futureDateLabel(daysAhead) {
+  const [year, month, day] = angolaDateInput(daysAhead).split("-");
+  return `${day}/${month}/${year}`;
+}
+
+async function startServer() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "boleia-test-"));
+  const db = openDb(":memory:");
+  const uploads = createUploads({ dir: path.join(tmp, "uploads") });
+  const sms = {
+    sent: [],
+    async sendOtp(phone, code) {
+      sms.sent.push({ phone, code });
+    },
+    lastCode(phone) {
+      const entry = [...sms.sent].reverse().find((item) => item.phone === phone);
+      if (!entry) throw new Error(`No OTP sent to ${phone}`);
+      return entry.code;
+    },
+  };
+  const app = createApp({
+    db,
+    geo: createStubGeo(),
+    sms,
+    uploads,
+    authSecret: "test-secret",
+    logger: { error: (...args) => console.error(...args) },
+  });
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  async function call(method, pathname, { token, body } = {}) {
+    const headers = {};
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const response = await fetch(base + pathname, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await response.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = text;
+      }
+    }
+    return { status: response.status, data };
+  }
+
+  async function close() {
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  return { db, uploads, sms, base, call, close };
+}
+
+test("A Boleia API — fluxo real completo", async (t) => {
+  const ctx = await startServer();
+  t.after(() => ctx.close());
+  const { call, db, sms } = ctx;
+
+  async function register({ phone, name, role, gender = "female" }) {
+    const otpRequest = await call("POST", "/api/auth/request-otp", { body: { phone } });
+    assert.equal(otpRequest.status, 200, JSON.stringify(otpRequest.data));
+    const normalized = `+244${phone.replace(/\D/g, "").slice(-9)}`;
+    const code = sms.lastCode(normalized);
+    const verify = await call("POST", "/api/auth/verify-otp", { body: { phone, code } });
+    assert.equal(verify.status, 200, JSON.stringify(verify.data));
+    assert.equal(verify.data.profile_complete, false);
+    const token = verify.data.token;
+    const upload = await call("POST", "/api/uploads", {
+      token,
+      body: { data_base64: PNG_BASE64, mime_type: "image/png" },
+    });
+    assert.equal(upload.status, 201, JSON.stringify(upload.data));
+    const patched = await call("PATCH", "/api/me", {
+      token,
+      body: { full_name: name, gender, role, photo_url: upload.data.url },
+    });
+    assert.equal(patched.status, 200, JSON.stringify(patched.data));
+    assert.equal(patched.data.profile_complete, true);
+    return { token, userId: verify.data.user.user_id, photoUrl: upload.data.url };
+  }
+
+  async function submitVerification(token, payload) {
+    const upload = async (mime = "image/png") => {
+      const response = await call("POST", "/api/uploads", {
+        token,
+        body: { data_base64: PNG_BASE64, mime_type: mime },
+      });
+      assert.equal(response.status, 201, JSON.stringify(response.data));
+      return response.data.url;
+    };
+    const body = {
+      level: payload.level,
+      bi_document_url: await upload("image/png"),
+      selfie_url: await upload("image/jpeg"),
+    };
+    if (payload.level === "driver") {
+      body.license_url = await upload("image/png");
+      body.vehicle_document_url = await upload("image/jpeg");
+      body.vehicle = {
+        type: "car",
+        brand: "Toyota",
+        model: "Corolla",
+        year: 2018,
+        color: "Prata",
+        plate: "LD-45-67-BB",
+        seats_total: 4,
+        has_ac: true,
+        photo_url: await upload("image/png"),
+      };
+    }
+    return call("POST", "/api/verification", { token, body });
+  }
+
+  await t.test("autenticação por OTP, perfil e privacidade do estado", async () => {
+    const bad = await call("POST", "/api/auth/request-otp", { body: { phone: "123" } });
+    assert.equal(bad.status, 400);
+
+    const first = await call("POST", "/api/auth/request-otp", { body: { phone: "923 000 001" } });
+    assert.equal(first.status, 200);
+    assert.ok(first.data.expires_in_seconds > 0);
+    // cooldown
+    const again = await call("POST", "/api/auth/request-otp", { body: { phone: "923000001" } });
+    assert.equal(again.status, 429);
+
+    const wrong = await call("POST", "/api/auth/verify-otp", { body: { phone: "923000001", code: "000000" } });
+    assert.equal(wrong.status, 400);
+    assert.equal(wrong.data.code === "otp_invalid" || wrong.data.code === "otp_locked", true);
+
+    const code = sms.lastCode("+244923000001");
+    const verify = await call("POST", "/api/auth/verify-otp", { body: { phone: "923000001", code } });
+    assert.equal(verify.status, 200);
+    const token = verify.data.token;
+    assert.ok(token);
+    assert.equal(verify.data.profile_complete, false);
+    assert.equal(verify.data.user.phone, "+244923000001");
+
+    // code is single-use
+    const replay = await call("POST", "/api/auth/verify-otp", { body: { phone: "923000001", code } });
+    assert.equal(replay.status, 400);
+
+    // incomplete profile cannot access state
+    const blocked = await call("GET", "/api/state", { token });
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.data.code, "profile_incomplete");
+
+    // invalid patch cases
+    assert.equal((await call("PATCH", "/api/me", { token, body: { full_name: "Ana", gender: "female", role: "both" } })).status, 422);
+    const badMime = await call("POST", "/api/uploads", { token, body: { data_base64: PNG_BASE64, mime_type: "text/plain" } });
+    assert.equal(badMime.status, 415);
+    const fakePng = await call("POST", "/api/uploads", {
+      token,
+      body: { data_base64: Buffer.from("not really an image................").toString("base64"), mime_type: "image/png" },
+    });
+    assert.equal(fakePng.status, 415);
+
+    const upload = await call("POST", "/api/uploads", { token, body: { data_base64: PNG_BASE64, mime_type: "image/png" } });
+    assert.equal(upload.status, 201);
+    assert.match(upload.data.url, /^\/uploads\/[a-f0-9]{32}\.png$/);
+
+    const patched = await call("PATCH", "/api/me", {
+      token,
+      body: { full_name: "Ana Silva", gender: "female", role: "both", photo_url: upload.data.url },
+    });
+    assert.equal(patched.status, 200);
+    assert.equal(patched.data.profile_complete, true);
+    assert.equal(patched.data.user.full_name, "Ana Silva");
+    assert.ok(patched.data.user.photo_url.startsWith("http://127.0.0.1:"));
+
+    // uploaded file is served
+    const served = await fetch(ctx.base + upload.data.url);
+    assert.equal(served.status, 200);
+    assert.equal(served.headers.get("content-type"), "image/png");
+
+    const state = await call("GET", "/api/state", { token });
+    assert.equal(state.status, 200);
+    assert.equal(state.data.me.user_id, verify.data.user.user_id);
+    for (const profile of Object.values(state.data.profiles)) {
+      assert.equal("phone" in profile, false);
+      assert.equal("full_name" in profile, false);
+    }
+    assert.deepEqual(state.data.rides, []);
+    assert.deepEqual(state.data.popular_routes, []);
+  });
+
+  // Main actors
+  const driver = await register({ phone: "923 100 001", name: "Carlos Motorista", role: "both" });
+  const passenger = await register({ phone: "923 100 002", name: "Beatriz Passageira", role: "passenger" });
+  const admin = await register({ phone: "923 100 003", name: "Administradora", role: "passenger" });
+  db.prepare("UPDATE users SET is_admin = 1 WHERE user_id = ?").run(admin.userId);
+
+  await t.test("verificação de documentos e aprovação por administrador", async () => {
+    // driver submits driver verification
+    const v1 = await submitVerification(driver.token, { level: "driver" });
+    assert.equal(v1.status, 201, JSON.stringify(v1.data));
+
+    // cannot submit twice while pending
+    const duplicate = await submitVerification(driver.token, { level: "driver" });
+    assert.equal(duplicate.status, 409);
+
+    const mePending = await call("GET", "/api/me", { token: driver.token });
+    assert.equal(mePending.data.user.verification.status, "pending");
+    assert.equal(mePending.data.vehicle.brand, "Toyota");
+
+    // passenger submits passenger verification
+    const v2 = await submitVerification(passenger.token, { level: "passenger" });
+    assert.equal(v2.status, 201, JSON.stringify(v2.data));
+
+    // non-admin cannot review
+    const forbidden = await call("POST", `/api/admin/verifications/${v1.data.verification_id}/review`, {
+      token: passenger.token,
+      body: { action: "approve" },
+    });
+    assert.equal(forbidden.status, 403);
+
+    // admin sees pending and approves both
+    const adminState = await call("GET", "/api/state", { token: admin.token });
+    assert.equal(adminState.data.pending_verifications.length, 2);
+
+    const approve1 = await call("POST", `/api/admin/verifications/${v1.data.verification_id}/review`, {
+      token: admin.token,
+      body: { action: "approve" },
+    });
+    assert.equal(approve1.status, 200);
+    const approve2 = await call("POST", `/api/admin/verifications/${v2.data.verification_id}/review`, {
+      token: admin.token,
+      body: { action: "approve" },
+    });
+    assert.equal(approve2.status, 200);
+
+    // reviewing twice conflicts
+    const again = await call("POST", `/api/admin/verifications/${v2.data.verification_id}/review`, {
+      token: admin.token,
+      body: { action: "approve" },
+    });
+    assert.equal(again.status, 409);
+
+    const driverMe = await call("GET", "/api/me", { token: driver.token });
+    assert.equal(driverMe.data.user.verification.status, "approved");
+    assert.equal(driverMe.data.user.verification.license_verified, true);
+    assert.equal(driverMe.data.user.verification.vehicle_doc_verified, true);
+    const passengerMe = await call("GET", "/api/me", { token: passenger.token });
+    assert.equal(passengerMe.data.user.verification.status, "approved");
+  });
+
+  let rideId = "";
+  let threadId = "";
+
+  await t.test("publicar boleia com geocodificação e rota reais", async () => {
+    const publish = await call("POST", "/api/rides", {
+      token: driver.token,
+      body: {
+        origin_name: "Viana",
+        destination_name: "Mutamba",
+        stop_name: "Estalagem",
+        date: futureDateLabel(1),
+        time: "07:00",
+        seats: 2,
+        price_kz: 1000,
+        allows_luggage: true,
+        women_only: false,
+        recurring: true,
+        notes: "Saio pontual de Viana.",
+      },
+    });
+    assert.equal(publish.status, 201, JSON.stringify(publish.data));
+    rideId = publish.data.ride_id;
+
+    // validation: non-multiple of 50, unknown place, past departure
+    const badPrice = await call("POST", "/api/rides", {
+      token: driver.token,
+      body: {
+        origin_name: "Viana",
+        destination_name: "Mutamba",
+        date: futureDateLabel(1),
+        time: "07:00",
+        seats: 1,
+        price_kz: 1033,
+      },
+    });
+    assert.equal(badPrice.status, 422);
+
+    const badPlace = await call("POST", "/api/rides", {
+      token: driver.token,
+      body: {
+        origin_name: "Lugar Inexistente",
+        destination_name: "Mutamba",
+        date: futureDateLabel(1),
+        time: "07:00",
+        seats: 1,
+        price_kz: 1000,
+      },
+    });
+    assert.equal(badPlace.status, 422);
+    assert.equal(badPlace.data.code, "place_not_found");
+
+    const past = await call("POST", "/api/rides", {
+      token: driver.token,
+      body: {
+        origin_name: "Viana",
+        destination_name: "Mutamba",
+        date: futureDateLabel(-1),
+        time: "07:00",
+        seats: 1,
+        price_kz: 1000,
+      },
+    });
+    assert.equal(past.status, 422);
+
+    // unverified passenger cannot publish
+    const forbidden = await call("POST", "/api/rides", {
+      token: passenger.token,
+      body: {
+        origin_name: "Viana",
+        destination_name: "Mutamba",
+        date: futureDateLabel(1),
+        time: "07:00",
+        seats: 1,
+        price_kz: 1000,
+      },
+    });
+    assert.equal(forbidden.status, 403);
+
+    const state = await call("GET", "/api/state", { token: passenger.token });
+    assert.equal(state.data.rides.length, 1);
+    const ride = state.data.rides[0];
+    assert.equal(ride.ride_id, rideId);
+    assert.equal(ride.seats_available, 2);
+    assert.equal(ride.price_full_route_kz, 1000);
+    assert.equal(ride.driver_id, driver.userId);
+    const route = state.data.routes.find((item) => item.route_id === ride.route_id);
+    assert.equal(route.origin.name, "Viana");
+    assert.equal(route.origin.lat, PLACES.viana.lat);
+    assert.equal(route.stops.length, 1);
+    assert.equal(route.distance_km, 20.5); // stub adds 2 km per extra waypoint
+    assert.equal(route.polyline, "stub_osrm_polyline");
+    assert.deepEqual(state.data.popular_routes, [{ origin: "Viana", destination: "Mutamba", from_kz: 1000 }]);
+  });
+
+  await t.test("reservas, lugares, pagamentos e chat privado", async () => {
+    // driver cannot book own ride
+    const own = await call("POST", `/api/rides/${rideId}/book`, {
+      token: driver.token,
+      body: { payment_method: "cash" },
+    });
+    assert.equal(own.status, 409);
+
+    const book = await call("POST", `/api/rides/${rideId}/book`, {
+      token: passenger.token,
+      body: { payment_method: "cash" },
+    });
+    assert.equal(book.status, 201, JSON.stringify(book.data));
+    assert.equal(book.data.total_price_kz, 1000);
+    threadId = book.data.thread_id;
+
+    // duplicate booking
+    const duplicate = await call("POST", `/api/rides/${rideId}/book`, {
+      token: passenger.token,
+      body: { payment_method: "cash" },
+    });
+    assert.equal(duplicate.status, 409);
+
+    let passengerState = await call("GET", "/api/state", { token: passenger.token });
+    let ride = passengerState.data.rides.find((item) => item.ride_id === rideId);
+    assert.equal(ride.seats_available, 1);
+    assert.equal(ride.seats_occupied, 1);
+    assert.equal(passengerState.data.bookings.length, 1);
+    assert.equal(passengerState.data.bookings[0].status, "confirmed");
+    assert.equal(passengerState.data.payments.length, 1);
+    assert.equal(passengerState.data.payments[0].status, "pending");
+    assert.equal(passengerState.data.payments[0].method, "cash");
+    assert.equal(passengerState.data.threads.length, 1);
+    const systemMessage = passengerState.data.messages.find((m) => m.thread_id === threadId);
+    assert.equal(systemMessage.type, "system");
+
+    // driver sees passenger public profile on the ride
+    const driverState = await call("GET", "/api/state", { token: driver.token });
+    const driverRide = driverState.data.rides.find((item) => item.ride_id === rideId);
+    assert.equal(driverRide.passengers_public.length, 1);
+    assert.equal(driverRide.passengers_public[0].user_id, passenger.userId);
+    assert.equal(driverRide.passengers_public[0].pickup_zone, "Viana");
+
+    // another user is not verified yet -> cannot book
+    const unverified = await register({ phone: "923 100 004", name: "Daniel Sem Verificação", role: "passenger" });
+    const denied = await call("POST", `/api/rides/${rideId}/book`, {
+      token: unverified.token,
+      body: { payment_method: "cash" },
+    });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.data.code, "passenger_not_verified");
+
+    // chat: passenger sends, driver replies
+    const emptyMessage = await call("POST", `/api/threads/${threadId}/messages`, {
+      token: passenger.token,
+      body: { body: "   " },
+    });
+    assert.equal(emptyMessage.status, 422);
+
+    const sent = await call("POST", `/api/threads/${threadId}/messages`, {
+      token: passenger.token,
+      body: { body: "Olá, confirmo a subida em Viana às 07:00." },
+    });
+    assert.equal(sent.status, 201, JSON.stringify(sent.data));
+
+    // unrelated user cannot read or post in the thread
+    const outsider = await call("POST", `/api/threads/${threadId}/messages`, {
+      token: unverified.token,
+      body: { body: "Intruso" },
+    });
+    assert.equal(outsider.status, 403);
+
+    const reply = await call("POST", `/api/threads/${threadId}/messages`, {
+      token: driver.token,
+      body: { body: "Combinado, até amanhã." },
+    });
+    assert.equal(reply.status, 201);
+
+    // passenger marks thread as read -> driver's reply gets read_at
+    const read = await call("POST", `/api/threads/${threadId}/read`, { token: passenger.token });
+    assert.equal(read.status, 200);
+    passengerState = await call("GET", "/api/state", { token: passenger.token });
+    const messages = passengerState.data.messages.filter((m) => m.thread_id === threadId);
+    assert.equal(messages.length, 3);
+    const driverReply = messages.find((m) => m.body === "Combinado, até amanhã.");
+    assert.ok(driverReply.read_at);
+    assert.equal(driverReply.sender_role, "driver");
+
+    // payment confirmation: only the driver of the ride can mark it paid
+    const paymentId = passengerState.data.payments[0].payment_id;
+    const passengerAttempt = await call("POST", `/api/payments/${paymentId}/mark-paid`, { token: passenger.token });
+    assert.equal(passengerAttempt.status, 403);
+    const paid = await call("POST", `/api/payments/${paymentId}/mark-paid`, { token: driver.token });
+    assert.equal(paid.status, 200);
+    passengerState = await call("GET", "/api/state", { token: passenger.token });
+    assert.equal(passengerState.data.payments[0].status, "paid");
+    assert.ok(passengerState.data.payments[0].paid_at);
+  });
+
+  await t.test("conclusão da viagem, avaliações e fecho do chat 2h depois", async () => {
+    const early = await call("POST", `/api/rides/${rideId}/complete`, { token: driver.token });
+    assert.equal(early.status, 409);
+    assert.equal(early.data.code, "ride_not_departed");
+
+    // time travel in the test database: departure was one hour ago
+    db.prepare("UPDATE rides SET departure_at = ? WHERE ride_id = ?").run(
+      angolaIso(new Date(Date.now() - 3600_000)),
+      rideId,
+    );
+
+    const nonDriver = await call("POST", `/api/rides/${rideId}/complete`, { token: passenger.token });
+    assert.equal(nonDriver.status, 403);
+
+    const complete = await call("POST", `/api/rides/${rideId}/complete`, { token: driver.token });
+    assert.equal(complete.status, 200);
+
+    const passengerState = await call("GET", "/api/state", { token: passenger.token });
+    const ride = passengerState.data.rides.find((item) => item.ride_id === rideId);
+    assert.equal(ride.status, "completed");
+    assert.ok(ride.completed_at);
+    assert.equal(passengerState.data.bookings[0].status, "completed");
+    assert.equal(passengerState.data.me.trips_completed, 1);
+
+    // ratings: passenger rates driver
+    const badStars = await call("POST", "/api/ratings", {
+      token: passenger.token,
+      body: { ride_id: rideId, ratee_id: driver.userId, stars: 9 },
+    });
+    assert.equal(badStars.status, 422);
+
+    const rateDriver = await call("POST", "/api/ratings", {
+      token: passenger.token,
+      body: { ride_id: rideId, ratee_id: driver.userId, stars: 5, comment: "Excelente viagem" },
+    });
+    assert.equal(rateDriver.status, 201);
+    const rateAgain = await call("POST", "/api/ratings", {
+      token: passenger.token,
+      body: { ride_id: rideId, ratee_id: driver.userId, stars: 4 },
+    });
+    assert.equal(rateAgain.status, 409);
+
+    // driver rates passenger; cannot rate outsider
+    const ratePassenger = await call("POST", "/api/ratings", {
+      token: driver.token,
+      body: { ride_id: rideId, ratee_id: passenger.userId, stars: 4 },
+    });
+    assert.equal(ratePassenger.status, 201);
+    const rateOutsider = await call("POST", "/api/ratings", {
+      token: driver.token,
+      body: { ride_id: rideId, ratee_id: admin.userId, stars: 5 },
+    });
+    assert.equal(rateOutsider.status, 403);
+
+    const driverState = await call("GET", "/api/state", { token: driver.token });
+    assert.equal(driverState.data.profiles[driver.userId].rating_avg, 5);
+    assert.equal(driverState.data.profiles[driver.userId].trips_completed, 1);
+    assert.equal(driverState.data.profiles[passenger.userId].rating_avg, 4);
+
+    // chat still works within 2h after completion, closes after that
+    const withinWindow = await call("POST", `/api/threads/${threadId}/messages`, {
+      token: passenger.token,
+      body: { body: "Obrigada pela viagem!" },
+    });
+    assert.equal(withinWindow.status, 201);
+
+    db.prepare("UPDATE rides SET completed_at = ? WHERE ride_id = ?").run(
+      angolaIso(new Date(Date.now() - 3 * 3600_000)),
+      rideId,
+    );
+    const closed = await call("POST", `/api/threads/${threadId}/messages`, {
+      token: passenger.token,
+      body: { body: "Já passou o prazo" },
+    });
+    assert.equal(closed.status, 403);
+    assert.equal(closed.data.code, "thread_closed");
+  });
+
+  await t.test("cancelamentos libertam lugares, fecham chat e atualizam pagamentos", async () => {
+    async function publishSimple(daysAhead) {
+      const response = await call("POST", "/api/rides", {
+        token: driver.token,
+        body: {
+          origin_name: "Cazenga",
+          destination_name: "Talatona",
+          date: futureDateLabel(daysAhead),
+          time: "06:45",
+          seats: 1,
+          price_kz: 1200,
+          allows_luggage: true,
+          women_only: false,
+          recurring: false,
+        },
+      });
+      assert.equal(response.status, 201, JSON.stringify(response.data));
+      return response.data.ride_id;
+    }
+
+    // Passenger cancels
+    const rideA = await publishSimple(2);
+    const bookingA = await call("POST", `/api/rides/${rideA}/book`, {
+      token: passenger.token,
+      body: { payment_method: "transfer" },
+    });
+    assert.equal(bookingA.status, 201);
+
+    // ride is full now
+    const other = await register({ phone: "923 100 005", name: "Eva Passageira", role: "passenger" });
+    const v = await submitVerification(other.token, { level: "passenger" });
+    await call("POST", `/api/admin/verifications/${v.data.verification_id}/review`, {
+      token: admin.token,
+      body: { action: "approve" },
+    });
+    const full = await call("POST", `/api/rides/${rideA}/book`, {
+      token: other.token,
+      body: { payment_method: "cash" },
+    });
+    assert.equal(full.status, 409);
+    assert.equal(full.data.code, "ride_full");
+
+    const cancel = await call("POST", `/api/bookings/${bookingA.data.booking_id}/cancel`, { token: passenger.token });
+    assert.equal(cancel.status, 200);
+    let state = await call("GET", "/api/state", { token: passenger.token });
+    const rideAfter = state.data.rides.find((item) => item.ride_id === rideA);
+    assert.equal(rideAfter.status, "active");
+    assert.equal(rideAfter.seats_available, 1);
+    const cancelledBooking = state.data.bookings.find((item) => item.booking_id === bookingA.data.booking_id);
+    assert.equal(cancelledBooking.status, "cancelled");
+    const failedPayment = state.data.payments.find((item) => item.booking_id === bookingA.data.booking_id);
+    assert.equal(failedPayment.status, "failed");
+    const closedThread = state.data.threads.find((item) => item.thread_id === bookingA.data.thread_id);
+    assert.equal(closedThread.status, "closed");
+
+    const chatAfterCancel = await call("POST", `/api/threads/${bookingA.data.thread_id}/messages`, {
+      token: passenger.token,
+      body: { body: "Ainda dá?" },
+    });
+    assert.equal(chatAfterCancel.status, 403);
+
+    // Driver cancels ride with a paid booking -> refunded + booking cancelled
+    const rideB = await publishSimple(3);
+    const bookingB = await call("POST", `/api/rides/${rideB}/book`, {
+      token: passenger.token,
+      body: { payment_method: "cash" },
+    });
+    assert.equal(bookingB.status, 201);
+    state = await call("GET", "/api/state", { token: passenger.token });
+    const paymentB = state.data.payments.find((item) => item.booking_id === bookingB.data.booking_id);
+    await call("POST", `/api/payments/${paymentB.payment_id}/mark-paid`, { token: driver.token });
+
+    const nonDriverCancel = await call("POST", `/api/rides/${rideB}/cancel`, { token: passenger.token });
+    assert.equal(nonDriverCancel.status, 403);
+    const driverCancel = await call("POST", `/api/rides/${rideB}/cancel`, { token: driver.token });
+    assert.equal(driverCancel.status, 200);
+
+    state = await call("GET", "/api/state", { token: passenger.token });
+    const rideBCancelled = state.data.rides.find((item) => item.ride_id === rideB);
+    assert.equal(rideBCancelled.status, "cancelled");
+    const bookingBCancelled = state.data.bookings.find((item) => item.booking_id === bookingB.data.booking_id);
+    assert.equal(bookingBCancelled.status, "cancelled");
+    const paymentBRefunded = state.data.payments.find((item) => item.booking_id === bookingB.data.booking_id);
+    assert.equal(paymentBRefunded.status, "refunded");
+    assert.equal(state.data.threads.find((item) => item.thread_id === bookingB.data.thread_id).status, "closed");
+
+    // cancelled ride no longer appears for other users' search
+    const otherState = await call("GET", "/api/state", { token: other.token });
+    assert.equal(otherState.data.rides.some((item) => item.ride_id === rideB), false);
+  });
+
+  await t.test("rejeição de verificação e nova submissão", async () => {
+    const user = await register({ phone: "923 100 006", name: "Filipe", role: "passenger" });
+    const first = await submitVerification(user.token, { level: "passenger" });
+    assert.equal(first.status, 201);
+    const reject = await call("POST", `/api/admin/verifications/${first.data.verification_id}/review`, {
+      token: admin.token,
+      body: { action: "reject", reason: "bi_photo_blurry" },
+    });
+    assert.equal(reject.status, 200);
+    let me = await call("GET", "/api/me", { token: user.token });
+    assert.equal(me.data.user.verification.status, "rejected");
+    assert.equal(me.data.user.verification.rejection_reason, "bi_photo_blurry");
+
+    // rejected user can resubmit
+    const second = await submitVerification(user.token, { level: "passenger" });
+    assert.equal(second.status, 201);
+    me = await call("GET", "/api/me", { token: user.token });
+    assert.equal(me.data.user.verification.status, "pending");
+  });
+
+  await t.test("boleia já partida não aceita reservas; pagamento confirmável após conclusão; upgrade para motorista", async () => {
+    const late = await register({ phone: "923 100 008", name: "Gina Passageira", role: "passenger" });
+    const verification = await submitVerification(late.token, { level: "passenger" });
+    await call("POST", `/api/admin/verifications/${verification.data.verification_id}/review`, {
+      token: admin.token,
+      body: { action: "approve" },
+    });
+
+    // A ride whose departure time has passed (but still not expired) rejects new bookings.
+    const departed = await call("POST", "/api/rides", {
+      token: driver.token,
+      body: {
+        origin_name: "Talatona",
+        destination_name: "Mutamba",
+        date: futureDateLabel(4),
+        time: "08:00",
+        seats: 1,
+        price_kz: 1000,
+      },
+    });
+    assert.equal(departed.status, 201, JSON.stringify(departed.data));
+    const departedRideId = departed.data.ride_id;
+    db.prepare("UPDATE rides SET departure_at = ? WHERE ride_id = ?").run(
+      angolaIso(new Date(Date.now() - 60 * 60 * 1000)),
+      departedRideId,
+    );
+    const lateBooking = await call("POST", `/api/rides/${departedRideId}/book`, {
+      token: late.token,
+      body: { payment_method: "cash" },
+    });
+    assert.equal(lateBooking.status, 409);
+    assert.equal(lateBooking.data.code, "ride_departed");
+
+    // A payment can still be confirmed by the driver after the ride is completed.
+    const ride = await call("POST", "/api/rides", {
+      token: driver.token,
+      body: {
+        origin_name: "Talatona",
+        destination_name: "Mutamba",
+        date: futureDateLabel(4),
+        time: "09:00",
+        seats: 1,
+        price_kz: 1200,
+      },
+    });
+    assert.equal(ride.status, 201, JSON.stringify(ride.data));
+    const booking = await call("POST", `/api/rides/${ride.data.ride_id}/book`, {
+      token: late.token,
+      body: { payment_method: "transfer" },
+    });
+    assert.equal(booking.status, 201, JSON.stringify(booking.data));
+    db.prepare("UPDATE rides SET departure_at = ? WHERE ride_id = ?").run(
+      angolaIso(new Date(Date.now() - 60 * 60 * 1000)),
+      ride.data.ride_id,
+    );
+    const completed = await call("POST", `/api/rides/${ride.data.ride_id}/complete`, { token: driver.token });
+    assert.equal(completed.status, 200, JSON.stringify(completed.data));
+    let state = await call("GET", "/api/state", { token: driver.token });
+    const payment = state.data.payments.find((item) => item.booking_id === booking.data.booking_id);
+    assert.equal(payment.status, "pending");
+    const paid = await call("POST", `/api/payments/${payment.payment_id}/mark-paid`, { token: driver.token });
+    assert.equal(paid.status, 200, JSON.stringify(paid.data));
+    state = await call("GET", "/api/state", { token: driver.token });
+    assert.equal(state.data.payments.find((item) => item.payment_id === payment.payment_id).status, "paid");
+
+    // An approved passenger cannot resubmit passenger verification...
+    const redundant = await submitVerification(passenger.token, { level: "passenger" });
+    assert.equal(redundant.status, 409);
+    // ...but can request a driver verification upgrade.
+    const upgrade = await submitVerification(passenger.token, { level: "driver" });
+    assert.equal(upgrade.status, 201, JSON.stringify(upgrade.data));
+    const approveUpgrade = await call("POST", `/api/admin/verifications/${upgrade.data.verification_id}/review`, {
+      token: admin.token,
+      body: { action: "approve" },
+    });
+    assert.equal(approveUpgrade.status, 200, JSON.stringify(approveUpgrade.data));
+    const passengerMe = await call("GET", "/api/me", { token: passenger.token });
+    assert.equal(passengerMe.data.user.verification.level, "driver");
+    assert.equal(passengerMe.data.user.verification.license_verified, true);
+    assert.equal(passengerMe.data.user.verification.vehicle_doc_verified, true);
+    assert.equal(passengerMe.data.vehicle.brand, "Toyota");
+    // Role is still "passenger", so publishing remains blocked until the role is changed.
+    const publishDenied = await call("POST", "/api/rides", {
+      token: passenger.token,
+      body: {
+        origin_name: "Talatona",
+        destination_name: "Mutamba",
+        date: futureDateLabel(4),
+        time: "10:00",
+        seats: 1,
+        price_kz: 1000,
+      },
+    });
+    assert.equal(publishDenied.status, 403);
+    // Changing the role to "both" then allows publishing.
+    const roleChange = await call("PATCH", "/api/me", { token: passenger.token, body: { role: "both" } });
+    assert.equal(roleChange.status, 200, JSON.stringify(roleChange.data));
+    const publishAllowed = await call("POST", "/api/rides", {
+      token: passenger.token,
+      body: {
+        origin_name: "Talatona",
+        destination_name: "Mutamba",
+        date: futureDateLabel(4),
+        time: "10:00",
+        seats: 2,
+        price_kz: 1000,
+      },
+    });
+    assert.equal(publishAllowed.status, 201, JSON.stringify(publishAllowed.data));
+  });
+
+  await t.test("logout revoga a sessão", async () => {
+    const temp = await register({ phone: "923 100 007", name: "Temp User", role: "passenger" });
+    assert.equal((await call("GET", "/api/me", { token: temp.token })).status, 200);
+    const logout = await call("POST", "/api/auth/logout", { token: temp.token });
+    assert.equal(logout.status, 200);
+    const after = await call("GET", "/api/me", { token: temp.token });
+    assert.equal(after.status, 401);
+  });
+});

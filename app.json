@@ -1,0 +1,42 @@
+{
+  "expo": {
+    "name": "A Boleia",
+    "slug": "a-boleia-angola",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "icon": "./assets/icon.png",
+    "ios": { "supportsTablet": true, "bundleIdentifier": "ao.aboleia.app" },
+    "android": {
+      "package": "ao.aboleia.app",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#00A86B"
+      }
+    },
+    "web": {
+      "bundler": "metro",
+      "name": "A Boleia",
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 220,
+          "resizeMode": "contain",
+          "backgroundColor": "#0F1F1A"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "A A Boleia precisa de acesso às tuas fotos para anexar a foto de perfil e os documentos de verificação (BI, carta de condução, livrete).",
+          "cameraPermission": "A A Boleia precisa da câmara para tirares a selfie de verificação e fotografar os documentos do veículo."
+        }
+      ]
+    ]
+  }
+}

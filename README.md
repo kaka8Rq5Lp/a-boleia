@@ -1,0 +1,131 @@
+# A Boleia — Angola
+
+App universal Expo/React Native (Android, iOS e web) com **backend próprio** em Node.js, sem dados de demonstração: autenticação real por telefone angolano + OTP, verificação documental, geocodificação e rotas reais (OpenStreetMap/OSRM), reservas, pagamentos registados (dinheiro ou transferência), chat privado por reserva e avaliações. A interface está em português; campos e modelos usam inglês em `snake_case`.
+
+A app **não cobra nem movimenta dinheiro**: o pagamento é combinado diretamente entre passageiro e motorista (cash ou transferência) e a app apenas regista a forma escolhida e a confirmação de recebimento pelo motorista.
+
+## Requisitos
+
+- Node.js 24+ (usa `node:sqlite` e type stripping nativo)
+- npm 10+
+- Expo CLI (incluída via `npx expo`)
+
+## Arranque rápido
+
+```sh
+npm install
+
+# 1) Arrancar o servidor (porta 4000, DB em data/a-boleia.db, uploads em uploads/)
+npm run server
+
+# 2) Arrancar a app noutro terminal
+npm start          # escolhe Android/iOS/web
+npm run web        # navegador
+npm run android    # emulador Android (usa http://10.0.2.2:4000 por defeito)
+npm run ios        # simulador iOS (macOS)
+```
+
+### Abrir no telemóvel pelo IP do PC
+
+Liga o PC e o telemóvel à mesma Wi-Fi. Atualiza a versão web quando mudares o código e inicia o servidor local:
+
+```sh
+npm run phone:build
+npm run phone
+```
+
+Depois abre `http://<IP-do-PC>` no navegador do telemóvel. A app usa a API configurada em `.env`; para um telemóvel físico, aponta `EXPO_PUBLIC_API_URL` ao IP do PC e à porta `4000`.
+
+Em desenvolvimento, sem gateway SMS configurado, o código OTP é impresso no log do servidor como:
+
+```
+[SMS] gateway não configurado — código OTP para +2449XXXXXXXX: 123456
+```
+
+### Bootstrap de administrador (obrigatório na primeira vez)
+
+```sh
+# 1) Entra na app com um número +244 e completa o perfil
+# 2) Torna esse utilizador administrador:
+npm run cli -- make-admin +2449XXXXXXXX
+# 3) Na app: Perfil → Administração (ou CLI abaixo) aprova/rejeita verificações
+```
+
+## CLI de administração
+
+```sh
+npm run cli -- make-admin <telefone>       # torna um utilizador administrador
+npm run cli -- remove-admin <telefone>     # remove permissões de administrador
+npm run cli -- pending                     # lista pedidos de verificação pendentes
+npm run cli -- approve <verification_id>   # aprova um pedido
+npm run cli -- reject <verification_id> [motivo]  # rejeita (motivos: bi_photo_blurry,
+                                           #   selfie_mismatch, license_expired,
+                                           #   vehicle_doc_invalid, name_mismatch)
+npm run cli -- users                       # lista utilizadores registados
+```
+
+Também podes rever verificações na própria app: Perfil → Administração (apenas para administradores).
+
+## Configuração
+
+### App (`.env` na raiz, lido pelo Expo via `EXPO_PUBLIC_`)
+
+Copia `.env.example` para `.env` e ajusta:
+
+- `EXPO_PUBLIC_API_URL` — URL da API. Por defeito: `http://10.0.2.2:4000` no emulador Android e `http://localhost:4000` nos restantes. Num telemóvel físico com Expo Go usa o IP da máquina na rede local (ex.: `http://192.168.1.50:4000`); em produção usa HTTPS (ex.: `https://api.aboleia.ao`).
+
+### Servidor (`server/.env`, copia de `server/.env.example`)
+
+- `PORT`, `HOST` — escuta do servidor (por defeito 4000 / 0.0.0.0)
+- `DB_PATH`, `UPLOADS_DIR` — local da base de dados SQLite e dos uploads (usa volumes persistentes em produção)
+- `PUBLIC_BASE_URL` — URL público da API, necessário atrás de um proxy HTTPS para gerar URLs corretas de imagens
+- `CORS_ORIGIN` — origem permitida para pedidos do browser (em produção: domínio da app web)
+- `OTP_SECRET` — **obrigatório em produção**: segredo usado para assinar OTP e sessões (gera um valor aleatório longo)
+- `SMS_WEBHOOK_URL`, `SMS_WEBHOOK_TOKEN` — gateway de SMS: recebe `POST { "to": "+2449...", "message": "..." }` e devolve 2xx. Sem isto, os OTP aparecem no log (apenas desenvolvimento)
+- `NOMINATIM_USER_AGENT` — identificação exigida pela política de uso do Nominatim (OpenStreetMap)
+- `NODE_USE_ENV_PROXY=1` + `HTTPS_PROXY` — apenas se a máquina precisar de um proxy para sair para a internet
+
+### Gateway SMS
+
+O servidor faz `POST SMS_WEBHOOK_URL` com JSON `{ "to": "...", "message": "..." }` e o header `Authorization: Bearer <SMS_WEBHOOK_TOKEN>`. Qualquer serviço que aceites este contrato serve (ex.: um webhook próprio que reencaminhe para um fornecedor angolano). O código OTP nunca é devolvido pela API.
+
+## Como funciona (resumo técnico)
+
+- **Backend sem dependências**: `node:http`, `node:sqlite`, `node:crypto`; reutiliza as regras de domínio de `src/domain/carpooling.ts` e `src/format.ts` via type stripping nativo do Node 24.
+- **Autenticação**: telefone angolano normalizado `+2449XXXXXXXX` + OTP de 6 dígitos (HMAC-SHA256, TTL 10 min, cooldown 60 s, máx. 5/hora, 5 tentativas). Sessões bearer com token SHA-256 e TTL 30 dias.
+- **Verificação**: BI + selfie (passageiro); carta de condução + documento do veículo + dados do veículo (motorista). Revisão manual por administrador; validade 12 meses; passageiro aprovado pode pedir upgrade para motorista.
+- **Geo**: Nominatim (restrito a Angola, throttle 1,1 s, cache em SQLite) + OSRM para distâncias/durações/polylines reais. Falhas devolvem erro — nada é simulado.
+- **Uploads**: `POST /api/uploads` (base64 JPG/PNG/WebP, validação por magic bytes, máx. 4 MB) para fotos de perfil, documentos e veículo.
+- **Estado**: `GET /api/state` devolve um snapshot completo; a app faz polling de 4 s quando ativa e um refresh forçado após cada ação.
+- **Ciclo de vida**: boleias expiram 3 h após a partida; reservas ficam `no_show`; o chat fecha 2 h após a conclusão; avaliações só após a conclusão; pagamento pendente pode ser confirmado pelo motorista mesmo depois da viagem concluída.
+- **Preços**: por passageiro, proporcional à distância percorrida, mínimo 300 Kz, arredondamento a 50 Kz; o preço da rota completa tem de ser múltiplo de 50 Kz.
+
+## Testes e validação
+
+```sh
+npm test               # 9 testes de integração da API (fluxo real completo)
+npm run typecheck      # tsc --noEmit
+npm run export:web     # build web estático (dist/)
+```
+
+Os testes arranam um servidor real em porta aleatória com base de dados temporária e cobrem: registo/OTP/onboarding, publicação com geocodificação, reserva com preço proporcional, chat, marcação de pagamento, conclusão, avaliação, cancelamentos, boleia partida e upgrade passageiro→motorista.
+
+> Nota: por trás de um proxy corporativo, os testes que usam serviços externos podem precisar de `NODE_USE_ENV_PROXY=1`.
+
+## Estrutura
+
+- `index.ts` / `App.tsx`: ponto de entrada e interface (fases de boot, autenticação, onboarding, app principal).
+- `src/domain/carpooling.ts`: modelos, validadores e regras de domínio (partilhados com o servidor).
+- `src/api.ts`: cliente HTTP (token, erros, timeouts), `src/media.ts`: uploads base64, `src/labels.ts`: rótulos PT.
+- `src/screens/`, `src/components/`: ecrãs e componentes da UI.
+- `server/`: API (`app.mjs`, `model.mjs`, `state.mjs`, `auth.mjs`, `geo.mjs`, `sms.mjs`, `uploads.mjs`, `admin.mjs`), CLI (`cli.mjs`) e testes (`test/api.test.mjs`).
+
+## Builds nativas e produção
+
+```sh
+npm run export:web            # site estático em dist/ (serve atrás de qualquer CDN/proxy)
+npx eas build -p android      # requer conta Expo/EAS
+npx eas build -p ios
+```
+
+Para produção: serve a API em HTTPS (ex.: atrás de um proxy reverso com Let's Encrypt), define `PUBLIC_BASE_URL` e `CORS_ORIGIN`, usa um `OTP_SECRET` aleatório longo, monta volumes persistentes para `data/` e `uploads/` e configura um gateway SMS real. As notificações push exigem uma conta EAS/FCM e não estão incluídas nesta versão.
