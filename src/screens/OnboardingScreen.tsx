@@ -19,6 +19,7 @@ import { TextInputField } from "../components/TextInputField";
 import { theme } from "../theme";
 
 export interface OnboardingProfileInput {
+  phone: string;
   full_name: string;
   gender: Gender;
   role: UserRole;
@@ -33,6 +34,7 @@ export interface OnboardingScreenProps {
 
 export function OnboardingScreen({ user, onComplete, onLogout }: OnboardingScreenProps) {
   const [fullName, setFullName] = useState("");
+  const [phoneDigits, setPhoneDigits] = useState(user.phone.replace(/^\+244/, ""));
   const [gender, setGender] = useState<Gender | null>(null);
   const [role, setRole] = useState<UserRole>("passenger");
   const [photo, setPhoto] = useState<{ localUri: string; url: string } | null>(null);
@@ -64,6 +66,11 @@ export function OnboardingScreen({ user, onComplete, onLogout }: OnboardingScree
       setError("Indica o teu nome completo (pelo menos 2 caracteres).");
       return;
     }
+    const phone = phoneDigits.replace(/\D/g, "").replace(/^244/, "").replace(/^0/, "");
+    if (!/^9\d{8}$/.test(phone)) {
+      setError("Indica um número angolano válido de 9 dígitos, por exemplo 923 000 001.");
+      return;
+    }
     if (!gender) {
       setError("Seleciona o teu género.");
       return;
@@ -74,7 +81,7 @@ export function OnboardingScreen({ user, onComplete, onLogout }: OnboardingScree
     }
     setSaving(true);
     try {
-      const message = await onComplete({ full_name: name, gender, role, photo_url: photo.url });
+      const message = await onComplete({ phone, full_name: name, gender, role, photo_url: photo.url });
       if (message) setError(message);
     } catch (err) {
       setError(errorMessage(err));
@@ -90,8 +97,8 @@ export function OnboardingScreen({ user, onComplete, onLogout }: OnboardingScree
         <View style={styles.phoneBanner}>
           <Text style={styles.phoneCheck}>✓</Text>
           <View style={styles.phoneCopy}>
-            <Text style={styles.phoneTitle}>Número confirmado</Text>
-            <Text style={styles.phoneNumber}>{user.phone}</Text>
+            <Text style={styles.phoneTitle}>Email confirmado</Text>
+            <Text style={styles.phoneNumber}>{user.email}</Text>
           </View>
         </View>
 
@@ -126,6 +133,19 @@ export function OnboardingScreen({ user, onComplete, onLogout }: OnboardingScree
 
         <View style={styles.card}>
           <Text style={styles.cardTitle}>Os teus dados</Text>
+          <TextInputField
+            label="Número de telemóvel (+244)"
+            value={phoneDigits}
+            onChangeText={(text) => {
+              setPhoneDigits(text.replace(/[^\d\s]/g, "").slice(0, 11));
+              if (error) setError("");
+            }}
+            placeholder="923 000 001"
+            keyboardType="phone-pad"
+            autoComplete="tel"
+            maxLength={11}
+            hint="Usamos o teu telemóvel nas funções da boleia. O código de entrada chega por email."
+          />
           <TextInputField
             label="Nome completo"
             value={fullName}

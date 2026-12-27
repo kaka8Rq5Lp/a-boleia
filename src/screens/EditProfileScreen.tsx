@@ -128,7 +128,7 @@ export function EditProfileScreen({ user, onBack, onSave }: EditProfileScreenPro
             value={gender}
             onChange={setGender}
           />
-          <Text style={styles.phoneNote}>Telemóvel verificado: {user.phone}</Text>
+          <Text style={styles.phoneNote}>Email de acesso: {user.email}</Text>
         </View>
 
         <View style={styles.card}>

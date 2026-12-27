@@ -87,8 +87,8 @@ function compilePattern(pattern) {
 }
 
 /** Builds the HTTP request handler with all API routes. */
-export function createApp({ db, geo, sms, uploads, authSecret, corsOrigin = "*", publicBaseUrl = "", logger = console }) {
-  const auth = createAuth({ db, sms, secret: authSecret });
+export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { console.log(`[EMAIL] gateway não configurado — código OTP para ${to}: ${code}`); } }, uploads, authSecret, corsOrigin = "*", publicBaseUrl = "", logger = console }) {
+  const auth = createAuth({ db, sms, email, secret: authSecret });
   const routes = [];
 
   function route(method, pattern, handler, opts = {}) {
@@ -137,6 +137,15 @@ export function createApp({ db, geo, sms, uploads, authSecret, corsOrigin = "*",
   // ---------------------------------------------------------------------------
   route("POST", "/api/auth/request-otp", ({ body }) => auth.requestOtp(body.phone));
 
+  route("POST", "/api/auth/request-email-otp", ({ body }) => auth.requestEmailOtp(body.email));
+
+  route("POST", "/api/auth/verify-email-otp", ({ body, baseUrl }) => {
+    const { user_id } = auth.verifyEmailOtp(body.email, body.code);
+    const row = getUserRow(user_id);
+    const token = auth.createSession(user_id);
+    return { token, user: userToDomain(row, baseUrl), profile_complete: isProfileComplete(row) };
+  });
+
   route("POST", "/api/auth/verify-otp", ({ body, baseUrl }) => {
     const { user_id } = auth.verifyOtp(body.phone, body.code);
     const row = getUserRow(user_id);
@@ -176,6 +185,13 @@ export function createApp({ db, geo, sms, uploads, authSecret, corsOrigin = "*",
     "/api/me",
     ({ body, userRow, baseUrl }) => {
       const current = getUserRow(userRow.user_id);
+      const phoneInput = body.phone === undefined ? current.phone : body.phone;
+      const phone = auth.normalizePhone(phoneInput);
+      if (!phone) {
+        throw unprocessable("Indica um número angolano válido de 9 dígitos, por exemplo 923 000 001.", "invalid_phone");
+      }
+      const phoneOwner = db.prepare("SELECT user_id FROM users WHERE phone = ? AND user_id <> ?").get(phone, current.user_id);
+      if (phoneOwner) throw conflict("Este número já está associado a outra conta.", "phone_in_use");
       const fullName = body.full_name === undefined ? current.full_name : cleanText(body.full_name);
       if (fullName.length < 2 || fullName.length > 80) {
         throw unprocessable("Indica o teu nome completo (entre 2 e 80 caracteres).", "invalid_name");
@@ -201,13 +217,14 @@ export function createApp({ db, geo, sms, uploads, authSecret, corsOrigin = "*",
       }
 
       const stamp = nowIso();
-      const updatedRow = { ...current, full_name: fullName, gender, role, photo_url: photoUrl, updated_at: stamp };
+      const updatedRow = { ...current, phone, full_name: fullName, gender, role, photo_url: photoUrl, updated_at: stamp };
       const domain = userToDomain(updatedRow, baseUrl);
       const issues = validateModel("user", domain);
       if (issues.length > 0) {
         throw unprocessable(`Não foi possível guardar o perfil: ${issues.map((i) => `${i.path} ${i.message}`).join("; ")}`);
       }
-      db.prepare("UPDATE users SET full_name = ?, gender = ?, role = ?, photo_url = ?, updated_at = ? WHERE user_id = ?").run(
+      db.prepare("UPDATE users SET phone = ?, full_name = ?, gender = ?, role = ?, photo_url = ?, updated_at = ? WHERE user_id = ?").run(
+        phone,
         fullName,
         gender,
         role,

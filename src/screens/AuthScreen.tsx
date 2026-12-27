@@ -24,22 +24,9 @@ interface OtpRequestResult {
   resend_after_seconds: number;
 }
 
-function localPhone(raw: string): string {
-  let digits = raw.replace(/\D/g, "");
-  if (digits.startsWith("00244")) digits = digits.slice(5);
-  else if (digits.startsWith("244")) digits = digits.slice(3);
-  if (digits.startsWith("0")) digits = digits.slice(1);
-  return digits;
-}
-
-function formatLocalPhone(digits: string): string {
-  if (digits.length !== 9) return digits;
-  return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6)}`;
-}
-
 export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
-  const [step, setStep] = useState<"phone" | "otp">("phone");
-  const [phoneDigits, setPhoneDigits] = useState("");
+  const [step, setStep] = useState<"email" | "otp">("email");
+  const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -54,25 +41,25 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
   }, [cooldownUntil]);
 
   const remainingSeconds = Math.max(0, Math.ceil((cooldownUntil - nowMs) / 1000));
-  const normalizedPhone = localPhone(phoneDigits);
-  const phoneValid = /^9\d{8}$/.test(normalizedPhone);
+  const normalizedEmail = email.trim().toLowerCase();
+  const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail);
 
   const requestOtp = async (resend = false) => {
     if (busy) return;
     setError("");
     setInfo("");
-    if (!phoneValid) {
-      setError("Indica um número angolano válido de 9 dígitos, por exemplo 923 000 001.");
+    if (!emailValid) {
+      setError("Indica um endereço de email válido.");
       return;
     }
     if (resend && remainingSeconds > 0) return;
     setBusy(true);
     try {
-      const result = await api.post<OtpRequestResult>("/api/auth/request-otp", { phone: normalizedPhone });
+      const result = await api.post<OtpRequestResult>("/api/auth/request-email-otp", { email: normalizedEmail });
       setStep("otp");
       setCode("");
       setInfo(
-        `Código enviado por SMS para +244 ${formatLocalPhone(normalizedPhone)}. Válido durante ${Math.round(result.expires_in_seconds / 60)} minutos.`,
+        `Código enviado para ${normalizedEmail}. Válido durante ${Math.round(result.expires_in_seconds / 60)} minutos.`,
       );
       setCooldownUntil(Date.now() + result.resend_after_seconds * 1000);
       setNowMs(Date.now());
@@ -96,13 +83,13 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
     if (busy) return;
     setError("");
     if (!/^\d{6}$/.test(code.trim())) {
-      setError("Introduz os 6 dígitos do código que recebeste por SMS.");
+      setError("Introduz os 6 dígitos do código que recebeste por email.");
       return;
     }
     setBusy(true);
     try {
-      const result = await api.post<AuthSessionResponse>("/api/auth/verify-otp", {
-        phone: normalizedPhone,
+      const result = await api.post<AuthSessionResponse>("/api/auth/verify-email-otp", {
+        email: normalizedEmail,
         code: code.trim(),
       });
       await onAuthenticated(result);
@@ -115,7 +102,7 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
 
   const changeNumber = () => {
     if (busy) return;
-    setStep("phone");
+    setStep("email");
     setCode("");
     setError("");
     setInfo("");
@@ -135,32 +122,33 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
           </View>
           <Text style={styles.heroEyebrow}>BOLEIA PARTILHADA · ANGOLA</Text>
           <Text style={styles.heroTitle}>
-            {step === "phone" ? "Entra com o teu número" : "Confirma o teu código"}
+            {step === "email" ? "Entra com o teu email" : "Confirma o teu código"}
           </Text>
           <Text style={styles.heroSubtitle}>
-            {step === "phone"
-              ? "Vais receber um código de 6 dígitos por SMS. Não precisas de palavra-passe."
-              : "Introduz o código que enviámos por SMS para entrares na tua conta."}
+            {step === "email"
+              ? "Vais receber um código de 6 dígitos por email. Não precisas de palavra-passe."
+              : "Introduz o código que enviámos por email para entrares na tua conta."}
           </Text>
         </View>
 
         <View style={styles.card}>
-          {notice && step === "phone" ? <Text style={styles.notice}>{notice}</Text> : null}
+          {notice && step === "email" ? <Text style={styles.notice}>{notice}</Text> : null}
 
-          {step === "phone" ? (
+          {step === "email" ? (
             <>
               <TextInputField
-                label="Número de telemóvel (+244)"
-                value={phoneDigits}
+                label="Endereço de email"
+                value={email}
                 onChangeText={(text) => {
-                  setPhoneDigits(text.replace(/[^\d\s]/g, "").slice(0, 11));
+                  setEmail(text.slice(0, 254));
                   if (error) setError("");
                 }}
-                placeholder="923 000 001"
-                keyboardType="phone-pad"
-                autoComplete="tel"
-                maxLength={11}
-                hint="Número angolano de 9 dígitos. O indicativo +244 é adicionado automaticamente."
+                placeholder="nome@exemplo.com"
+                keyboardType="email-address"
+                autoCapitalize="none"
+                autoComplete="email"
+                maxLength={254}
+                hint="O código de acesso será enviado para este endereço."
                 error={error || undefined}
                 returnKeyType="done"
                 onSubmitEditing={() => {
@@ -168,12 +156,12 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
                 }}
               />
               <PrimaryButton
-                label={busy ? "A enviar código..." : "Receber código por SMS"}
+                label={busy ? "A enviar código..." : "Receber código por email"}
                 icon="✉"
                 onPress={() => {
                   void requestOtp(false);
                 }}
-                disabled={busy || !phoneValid}
+                disabled={busy || !emailValid}
               />
             </>
           ) : (
@@ -188,7 +176,7 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
                 }}
                 placeholder="000000"
                 keyboardType="number-pad"
-                autoComplete="sms-otp"
+                autoComplete="one-time-code"
                 maxLength={6}
                 error={error || undefined}
                 returnKeyType="done"
@@ -216,12 +204,12 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
                 />
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="Usar outro número"
+                  accessibilityLabel="Usar outro email"
                   onPress={changeNumber}
                   disabled={busy}
                   style={({ pressed }) => [styles.linkButton, pressed && styles.pressed]}
                 >
-                  <Text style={styles.linkText}>Usar outro número</Text>
+                  <Text style={styles.linkText}>Usar outro email</Text>
                 </Pressable>
               </View>
             </>
@@ -231,7 +219,7 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
         <View style={styles.privacyCard}>
           <Text style={styles.privacyTitle}>Privacidade à séria</Text>
           <Text style={styles.privacyText}>
-            O teu número serve apenas para entrar na conta. Nomes completos e contactos nunca são mostrados nas
+            O teu email serve para entrar na conta. Nomes completos e contactos nunca são mostrados nas
             boleias, na pesquisa nem no chat privado.
           </Text>
         </View>

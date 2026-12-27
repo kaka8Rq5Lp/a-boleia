@@ -6,6 +6,7 @@ import { openDb } from "./db.mjs";
 import { createOsmGeo } from "./geo.mjs";
 import { expireStaleRides } from "./model.mjs";
 import { createSmsSender } from "./sms.mjs";
+import { createEmailSender } from "./email.mjs";
 import { createUploads } from "./uploads.mjs";
 
 const rootDir = path.resolve(import.meta.dirname, "..");
@@ -21,6 +22,8 @@ const config = {
   smsWebhookToken: process.env.SMS_WEBHOOK_TOKEN || "",
   brevoApiKey: process.env.BREVO_API_KEY || "",
   brevoSender: process.env.BREVO_SMS_SENDER || "",
+  brevoEmailSender: process.env.BREVO_EMAIL_SENDER || "",
+  brevoEmailSenderName: process.env.BREVO_EMAIL_SENDER_NAME || "A Boleia",
   kambaApiKey: process.env.KAMBASMS_API_KEY || "",
   easySendSmsApiKey: process.env.EASYSENDSMS_API_KEY || "",
   easySendSmsSender: process.env.EASYSENDSMS_SENDER || "",
@@ -54,11 +57,17 @@ const sms = createSmsSender({
   easySendSmsSender: config.easySendSmsSender,
   log: console.log,
 });
+const email = createEmailSender({
+  apiKey: config.brevoApiKey,
+  senderEmail: config.brevoEmailSender,
+  senderName: config.brevoEmailSenderName,
+  log: console.log,
+});
 const geo = createOsmGeo({ db, userAgent: config.nominatimUserAgent });
 
-if (!sms.configured) {
+if (!email.configured) {
   console.warn(
-    "[config] Nenhum gateway SMS configurado (KAMBASMS_API_KEY, EASYSENDSMS_API_KEY, BREVO_API_KEY ou SMS_WEBHOOK_URL): os códigos OTP são impressos no log do servidor (apenas para desenvolvimento). Em produção configura o gateway SMS.",
+    "[config] Email OTP sem configuração (define BREVO_API_KEY e BREVO_EMAIL_SENDER): os códigos são impressos no log apenas em desenvolvimento.",
   );
 }
 
@@ -66,6 +75,7 @@ const app = createApp({
   db,
   geo,
   sms,
+  email,
   uploads,
   authSecret: config.otpSecret,
   corsOrigin: config.corsOrigin,

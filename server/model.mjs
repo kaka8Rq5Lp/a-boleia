@@ -16,7 +16,7 @@ export function absUrl(baseUrl, url) {
 }
 
 export function isProfileComplete(row) {
-  return Boolean(row && row.full_name && row.full_name.trim() && row.photo_url && row.gender);
+  return Boolean(row && row.full_name && row.full_name.trim() && row.phone && row.photo_url && row.gender);
 }
 
 export function effectiveVerificationStatus(row) {
@@ -37,8 +37,10 @@ export function userToDomain(row, baseUrl) {
   return {
     user_id: row.user_id,
     full_name: row.full_name,
-    phone: row.phone,
+    phone: row.phone ?? "",
     phone_verified: Boolean(row.phone_verified),
+    email: row.email ?? "",
+    email_verified: Boolean(row.email_verified),
     photo_url: absUrl(baseUrl, row.photo_url),
     gender: row.gender,
     role: row.role,
@@ -65,7 +67,7 @@ export function userToDomain(row, baseUrl) {
 function isVerifiedRow(row) {
   const status = effectiveVerificationStatus(row);
   if (status !== "approved") return false;
-  if (!row.phone_verified || !row.photo_url) return false;
+  if (!(row.phone_verified || row.email_verified) || !row.photo_url) return false;
   if (!row.bi_verified || !row.selfie_verified) return false;
   if (row.verification_level === "driver") {
     return Boolean(row.license_verified && row.vehicle_doc_verified);

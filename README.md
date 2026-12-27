@@ -1,6 +1,6 @@
 # A Boleia — Angola
 
-App universal Expo/React Native (Android, iOS e web) com **backend próprio** em Node.js, sem dados de demonstração: autenticação real por telefone angolano + OTP, verificação documental, geocodificação e rotas reais (OpenStreetMap/OSRM), reservas, pagamentos registados (dinheiro ou transferência), chat privado por reserva e avaliações. A interface está em português; campos e modelos usam inglês em `snake_case`.
+App universal Expo/React Native (Android, iOS e web) com **backend próprio** em Node.js, sem dados de demonstração: autenticação por email + OTP, perfil com telefone angolano, verificação documental, geocodificação e rotas reais (OpenStreetMap/OSRM), reservas, pagamentos registados (dinheiro ou transferência), chat privado por reserva e avaliações. A interface está em português; campos e modelos usam inglês em `snake_case`.
 
 A app **não cobra nem movimenta dinheiro**: o pagamento é combinado diretamente entre passageiro e motorista (cash ou transferência) e a app apenas regista a forma escolhida e a confirmação de recebimento pelo motorista.
 
@@ -36,7 +36,7 @@ npm run phone
 
 Depois abre `http://<IP-do-PC>` no navegador do telemóvel. A app usa a API configurada em `.env`; para um telemóvel físico, aponta `EXPO_PUBLIC_API_URL` ao IP do PC e à porta `4000`.
 
-Em desenvolvimento, sem gateway SMS configurado, o código OTP é impresso no log do servidor como:
+Em desenvolvimento, sem envio de email configurado, o código OTP é impresso no log do servidor.
 
 ```
 [SMS] gateway não configurado — código OTP para +2449XXXXXXXX: 123456
@@ -45,7 +45,7 @@ Em desenvolvimento, sem gateway SMS configurado, o código OTP é impresso no lo
 ### Bootstrap de administrador (obrigatório na primeira vez)
 
 ```sh
-# 1) Entra na app com um número +244 e completa o perfil
+# 1) Entra na app com o email e completa o perfil, incluindo o telemóvel +244
 # 2) Torna esse utilizador administrador:
 npm run cli -- make-admin +2449XXXXXXXX
 # 3) Na app: Perfil → Administração (ou CLI abaixo) aprova/rejeita verificações
@@ -84,11 +84,17 @@ Copia `.env.example` para `.env` e ajusta:
 - `KAMBASMS_API_KEY` — gateway de SMS via KambaSMS (Angola; Unitel/Movicel/Africell; chaves `kamba_test_...` são sandbox). Recomendado: 3 SMS grátis após aprovação do Sender ID
 - `EASYSENDSMS_API_KEY`, `EASYSENDSMS_SENDER` — gateway de SMS via EasySendSMS (15 créditos grátis no registo; remetente até 11 caracteres, por defeito `ABoleia`)
 - `BREVO_API_KEY`, `BREVO_SMS_SENDER` — gateway de SMS via Brevo (API transacional v3; exige comprar créditos SMS na Brevo; remetente até 11 caracteres, por defeito `ABoleia`)
+- `BREVO_EMAIL_SENDER` — endereço de remetente verificado na Brevo para enviar códigos de acesso por email (usa `BREVO_API_KEY`)
+- `BREVO_EMAIL_SENDER_NAME` — nome apresentado no remetente, por defeito `A Boleia`
 - `SMS_WEBHOOK_URL`, `SMS_WEBHOOK_TOKEN` — gateway de SMS genérico: recebe `POST { "to": "+2449...", "message": "..." }` e devolve 2xx. Sem nenhum gateway, os OTP aparecem no log (apenas desenvolvimento)
 - `NOMINATIM_USER_AGENT` — identificação exigida pela política de uso do Nominatim (OpenStreetMap)
 - `NODE_USE_ENV_PROXY=1` + `HTTPS_PROXY` — apenas se a máquina precisar de um proxy para sair para a internet
 
-### Gateway SMS
+### Código de acesso por email
+
+O login envia códigos usando a API transacional da Brevo. Define `BREVO_API_KEY` e `BREVO_EMAIL_SENDER` em `server/.env`; o endereço remetente tem de estar verificado na Brevo. Em desenvolvimento, se não estiver configurado, o código aparece no log do servidor.
+
+### Gateways SMS (para fluxos telefónicos futuros)
 
 Gateways suportados (o primeiro configurado ganha, por esta ordem):
 
@@ -102,7 +108,7 @@ O código OTP nunca é devolvido pela API. Sem gateway, o OTP só aparece nos lo
 ## Como funciona (resumo técnico)
 
 - **Backend sem dependências**: `node:http`, `node:sqlite`, `node:crypto`; reutiliza as regras de domínio de `src/domain/carpooling.ts` e `src/format.ts` via type stripping nativo do Node 24.
-- **Autenticação**: telefone angolano normalizado `+2449XXXXXXXX` + OTP de 6 dígitos (HMAC-SHA256, TTL 10 min, cooldown 60 s, máx. 5/hora, 5 tentativas). Sessões bearer com token SHA-256 e TTL 30 dias.
+- **Autenticação**: email normalizado + OTP de 6 dígitos (HMAC-SHA256, TTL 10 min, cooldown 60 s, máx. 5/hora, 5 tentativas). O telefone angolano é recolhido no perfil. Sessões bearer com token SHA-256 e TTL 30 dias.
 - **Verificação**: BI + selfie (passageiro); carta de condução + documento do veículo + dados do veículo (motorista). Revisão manual por administrador; validade 12 meses; passageiro aprovado pode pedir upgrade para motorista.
 - **Geo**: Nominatim (restrito a Angola, throttle 1,1 s, cache em SQLite) + OSRM para distâncias/durações/polylines reais. Falhas devolvem erro — nada é simulado.
 - **Uploads**: `POST /api/uploads` (base64 JPG/PNG/WebP, validação por magic bytes, máx. 4 MB) para fotos de perfil, documentos e veículo.

@@ -48,6 +48,8 @@ export interface User {
   full_name: string;
   phone: string;
   phone_verified: boolean;
+  email: string;
+  email_verified: boolean;
   photo_url: string;
   gender: Gender;
   role: UserRole;
@@ -304,8 +306,12 @@ export function validateModel(model: ModelName, value: unknown): ValidationIssue
   switch (model) {
     case "user": {
       id("user_id", "usr"); str("full_name");
-      req("phone", v => isString(v) && /^\+2449\d{8}$/.test(v), "must use +2449 followed by 8 digits");
-      bool("phone_verified"); str("photo_url"); en("gender", enumValues.gender); en("role", enumValues.role);
+      req("phone", v => isString(v) && (!v || /^\+2449\d{8}$/.test(v)), "must be empty or use +2449 followed by 8 digits");
+      bool("phone_verified");
+      if (!isString(obj.email) || (obj.email !== "" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(obj.email))) {
+        errors.push({ path: "email", message: "must be empty or a valid email address" });
+      }
+      bool("email_verified"); str("photo_url"); en("gender", enumValues.gender); en("role", enumValues.role);
       req("rating_avg", v => isNum(v) && v >= 0 && v <= 5); integer("rating_count"); integer("trips_completed");
       iso("created_at"); iso("updated_at");
       if (!isRecord(obj.verification)) errors.push({ path: "verification", message: "is required" });
@@ -374,7 +380,7 @@ export function validateModel(model: ModelName, value: unknown): ValidationIssue
 function hasApprovedVerification(user: User): boolean {
   const v = user.verification;
   const current = v.status === "approved" && !!v.expires_at && Date.parse(v.expires_at) > Date.now();
-  return user.phone_verified && !!user.photo_url && current && v.bi_verified && v.selfie_verified &&
+  return (user.phone_verified || user.email_verified) && !!user.photo_url && current && v.bi_verified && v.selfie_verified &&
     (v.level === "passenger" || (v.license_verified && v.vehicle_doc_verified));
 }
 export function canPublishRide(user: User): boolean {

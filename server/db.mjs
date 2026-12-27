@@ -5,12 +5,14 @@ import path from "node:path";
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
   user_id TEXT PRIMARY KEY,
-  phone TEXT NOT NULL UNIQUE,
+  phone TEXT UNIQUE,
+  email TEXT UNIQUE,
   full_name TEXT NOT NULL DEFAULT '',
   photo_url TEXT NOT NULL DEFAULT '',
   gender TEXT,
   role TEXT NOT NULL DEFAULT 'passenger',
   phone_verified INTEGER NOT NULL DEFAULT 0,
+  email_verified INTEGER NOT NULL DEFAULT 0,
   rating_sum INTEGER NOT NULL DEFAULT 0,
   rating_count INTEGER NOT NULL DEFAULT 0,
   trips_completed INTEGER NOT NULL DEFAULT 0,
@@ -64,6 +66,17 @@ CREATE INDEX IF NOT EXISTS idx_verifications_status ON verifications (status, su
 
 CREATE TABLE IF NOT EXISTS otp_codes (
   phone TEXT PRIMARY KEY,
+  code_hash TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  last_sent_at TEXT NOT NULL,
+  send_count INTEGER NOT NULL DEFAULT 1,
+  window_started_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS email_otp_codes (
+  email TEXT PRIMARY KEY,
   code_hash TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
@@ -207,6 +220,46 @@ export function openDb(dbPath) {
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec(SCHEMA);
+  // Existing databases used a mandatory phone number. Rebuild users once so
+  // email-first accounts can add their phone during profile setup.
+  const userColumns = db.prepare("PRAGMA table_info(users)").all();
+  const phoneColumn = userColumns.find((column) => column.name === "phone");
+  if (phoneColumn?.notnull) {
+    db.exec(`
+      ALTER TABLE users RENAME TO users_phone_required;
+      CREATE TABLE users (
+        user_id TEXT PRIMARY KEY,
+        phone TEXT UNIQUE,
+        email TEXT UNIQUE,
+        full_name TEXT NOT NULL DEFAULT '', photo_url TEXT NOT NULL DEFAULT '', gender TEXT,
+        role TEXT NOT NULL DEFAULT 'passenger', phone_verified INTEGER NOT NULL DEFAULT 0,
+        email_verified INTEGER NOT NULL DEFAULT 0, rating_sum INTEGER NOT NULL DEFAULT 0,
+        rating_count INTEGER NOT NULL DEFAULT 0, trips_completed INTEGER NOT NULL DEFAULT 0,
+        is_admin INTEGER NOT NULL DEFAULT 0, verification_status TEXT NOT NULL DEFAULT 'not_submitted',
+        verification_level TEXT NOT NULL DEFAULT 'passenger', bi_verified INTEGER NOT NULL DEFAULT 0,
+        selfie_verified INTEGER NOT NULL DEFAULT 0, license_verified INTEGER NOT NULL DEFAULT 0,
+        vehicle_doc_verified INTEGER NOT NULL DEFAULT 0, verification_submitted_at TEXT,
+        verification_approved_at TEXT, verification_expires_at TEXT, verification_rejection_reason TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO users (user_id, phone, full_name, photo_url, gender, role, phone_verified,
+        rating_sum, rating_count, trips_completed, is_admin, verification_status, verification_level,
+        bi_verified, selfie_verified, license_verified, vehicle_doc_verified, verification_submitted_at,
+        verification_approved_at, verification_expires_at, verification_rejection_reason, created_at, updated_at)
+      SELECT user_id, phone, full_name, photo_url, gender, role, phone_verified, rating_sum, rating_count,
+        trips_completed, is_admin, verification_status, verification_level, bi_verified, selfie_verified,
+        license_verified, vehicle_doc_verified, verification_submitted_at, verification_approved_at,
+        verification_expires_at, verification_rejection_reason, created_at, updated_at
+      FROM users_phone_required;
+      DROP TABLE users_phone_required;
+    `);
+  } else if (!userColumns.some((column) => column.name === "email")) {
+    db.exec("ALTER TABLE users ADD COLUMN email TEXT;");
+  }
+  const migratedColumns = db.prepare("PRAGMA table_info(users)").all();
+  if (!migratedColumns.some((column) => column.name === "email_verified")) {
+    db.exec("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;");
+  }
   return db;
 }
 

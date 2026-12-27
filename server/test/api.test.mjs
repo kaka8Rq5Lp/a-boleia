@@ -61,10 +61,22 @@ async function startServer() {
       return entry.code;
     },
   };
+  const email = {
+    sent: [],
+    async sendOtp(address, code) {
+      email.sent.push({ address, code });
+    },
+    lastCode(address) {
+      const entry = [...email.sent].reverse().find((item) => item.address === address.toLowerCase());
+      if (!entry) throw new Error(`No email OTP sent to ${address}`);
+      return entry.code;
+    },
+  };
   const app = createApp({
     db,
     geo: createStubGeo(),
     sms,
+    email,
     uploads,
     authSecret: "test-secret",
     logger: { error: (...args) => console.error(...args) },
@@ -100,13 +112,13 @@ async function startServer() {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 
-  return { db, uploads, sms, base, call, close };
+  return { db, uploads, sms, email, base, call, close };
 }
 
 test("A Boleia API — fluxo real completo", async (t) => {
   const ctx = await startServer();
   t.after(() => ctx.close());
-  const { call, db, sms } = ctx;
+  const { call, db, sms, email } = ctx;
 
   async function register({ phone, name, role, gender = "female" }) {
     const otpRequest = await call("POST", "/api/auth/request-otp", { body: { phone } });
@@ -232,6 +244,48 @@ test("A Boleia API — fluxo real completo", async (t) => {
     }
     assert.deepEqual(state.data.rides, []);
     assert.deepEqual(state.data.popular_routes, []);
+  });
+
+  await t.test("login por email OTP e telemóvel no perfil", async () => {
+    const invalid = await call("POST", "/api/auth/request-email-otp", { body: { email: "sem-email" } });
+    assert.equal(invalid.status, 400);
+
+    const request = await call("POST", "/api/auth/request-email-otp", { body: { email: "Novo.Utilizador@example.com" } });
+    assert.equal(request.status, 200, JSON.stringify(request.data));
+    const wrong = await call("POST", "/api/auth/verify-email-otp", {
+      body: { email: "novo.utilizador@example.com", code: "xxxxxx" },
+    });
+    assert.equal(wrong.status, 400);
+
+    const code = email.lastCode("novo.utilizador@example.com");
+    const verified = await call("POST", "/api/auth/verify-email-otp", {
+      body: { email: "novo.utilizador@example.com", code },
+    });
+    assert.equal(verified.status, 200, JSON.stringify(verified.data));
+    assert.equal(verified.data.user.email, "novo.utilizador@example.com");
+    assert.equal(verified.data.user.email_verified, true);
+    assert.equal(verified.data.user.phone, "");
+    assert.equal(verified.data.profile_complete, false);
+
+    const upload = await call("POST", "/api/uploads", {
+      token: verified.data.token,
+      body: { data_base64: PNG_BASE64, mime_type: "image/png" },
+    });
+    assert.equal(upload.status, 201, JSON.stringify(upload.data));
+    const completed = await call("PATCH", "/api/me", {
+      token: verified.data.token,
+      body: {
+        phone: "923 000 010",
+        full_name: "Novo Utilizador",
+        gender: "male",
+        role: "passenger",
+        photo_url: upload.data.url,
+      },
+    });
+    assert.equal(completed.status, 200, JSON.stringify(completed.data));
+    assert.equal(completed.data.profile_complete, true);
+    assert.equal(completed.data.user.phone, "+244923000010");
+    assert.equal(completed.data.user.email_verified, true);
   });
 
   // Main actors

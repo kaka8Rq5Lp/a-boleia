@@ -94,7 +94,7 @@ export function ProfileScreen({
             showRating={false}
           />
           <Text style={styles.name}>{user.full_name}</Text>
-          <Text style={styles.phone}>{user.phone}</Text>
+          <Text style={styles.phone}>{user.phone ? `Telemóvel: ${user.phone}` : "Telemóvel por adicionar"}</Text>
           <Text style={styles.identity}>
             {ROLE_LABEL[user.role]} · {GENDER_LABEL[user.gender]}
           </Text>
@@ -137,6 +137,7 @@ export function ProfileScreen({
             <Text style={styles.expiry}>Expirou em {formatDepartureDate(verification.expires_at)}.</Text>
           ) : null}
           <View style={styles.verifyList}>
+            <VerifyLine label="Email confirmado" done={user.email_verified} />
             <VerifyLine label="Telefone confirmado" done={user.phone_verified} />
             <VerifyLine label="Bilhete de Identidade" done={verification.bi_verified} />
             <VerifyLine label="Selfie e foto de perfil" done={verification.selfie_verified} />
