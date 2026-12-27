@@ -81,13 +81,14 @@ Copia `.env.example` para `.env` e ajusta:
 - `PUBLIC_BASE_URL` — URL público da API, necessário atrás de um proxy HTTPS para gerar URLs corretas de imagens
 - `CORS_ORIGIN` — origem permitida para pedidos do browser (em produção: domínio da app web)
 - `OTP_SECRET` — **obrigatório em produção**: segredo usado para assinar OTP e sessões (gera um valor aleatório longo)
-- `SMS_WEBHOOK_URL`, `SMS_WEBHOOK_TOKEN` — gateway de SMS: recebe `POST { "to": "+2449...", "message": "..." }` e devolve 2xx. Sem isto, os OTP aparecem no log (apenas desenvolvimento)
+- `BREVO_API_KEY`, `BREVO_SMS_SENDER` — gateway de SMS via Brevo (API transacional v3; remetente registado na Brevo, até 11 caracteres sem espaços, por defeito `ABoleia`)
+- `SMS_WEBHOOK_URL`, `SMS_WEBHOOK_TOKEN` — gateway de SMS genérico: recebe `POST { "to": "+2449...", "message": "..." }` e devolve 2xx. Sem nenhum gateway, os OTP aparecem no log (apenas desenvolvimento)
 - `NOMINATIM_USER_AGENT` — identificação exigida pela política de uso do Nominatim (OpenStreetMap)
 - `NODE_USE_ENV_PROXY=1` + `HTTPS_PROXY` — apenas se a máquina precisar de um proxy para sair para a internet
 
 ### Gateway SMS
 
-O servidor faz `POST SMS_WEBHOOK_URL` com JSON `{ "to": "...", "message": "..." }` e o header `Authorization: Bearer <SMS_WEBHOOK_TOKEN>`. Qualquer serviço que aceites este contrato serve (ex.: um webhook próprio que reencaminhe para um fornecedor angolano). O código OTP nunca é devolvido pela API.
+Podes usar um webhook próprio (`SMS_WEBHOOK_URL` + `SMS_WEBHOOK_TOKEN`) ou a integração direta Brevo (`BREVO_API_KEY` + `BREVO_SMS_SENDER`). O código OTP nunca é devolvido pela API. Sem gateway, o OTP só aparece nos logs em desenvolvimento; em produção, o envio falha sem registar o código.
 
 ## Como funciona (resumo técnico)
 

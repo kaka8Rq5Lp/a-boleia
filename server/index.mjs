@@ -19,6 +19,8 @@ const config = {
   corsOrigin: process.env.CORS_ORIGIN || "*",
   smsWebhookUrl: process.env.SMS_WEBHOOK_URL || "",
   smsWebhookToken: process.env.SMS_WEBHOOK_TOKEN || "",
+  brevoApiKey: process.env.BREVO_API_KEY || "",
+  brevoSender: process.env.BREVO_SMS_SENDER || "",
   nominatimUserAgent:
     process.env.NOMINATIM_USER_AGENT || "A Boleia/1.0 (https://aboleia.ao; suporte@aboleia.ao)",
   otpSecret: process.env.OTP_SECRET || "",
@@ -42,13 +44,15 @@ const uploads = createUploads({ dir: config.uploadsDir });
 const sms = createSmsSender({
   webhookUrl: config.smsWebhookUrl,
   webhookToken: config.smsWebhookToken,
+  brevoApiKey: config.brevoApiKey,
+  brevoSender: config.brevoSender,
   log: console.log,
 });
 const geo = createOsmGeo({ db, userAgent: config.nominatimUserAgent });
 
 if (!sms.configured) {
   console.warn(
-    "[config] SMS_WEBHOOK_URL não definido: os códigos OTP são impressos no log do servidor (apenas para desenvolvimento). Em produção configura o gateway SMS.",
+    "[config] Nenhum gateway SMS configurado (BREVO_API_KEY ou SMS_WEBHOOK_URL): os códigos OTP são impressos no log do servidor (apenas para desenvolvimento). Em produção configura o gateway SMS.",
   );
 }
 
