@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Capacitor } from "@capacitor/core";
 import {
   KeyboardAvoidingView,
   Platform,
@@ -29,7 +30,10 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
   const { width } = useWindowDimensions();
   const desktop = Platform.OS === "web" && width >= 900;
   const androidBrowser =
-    Platform.OS === "web" && typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+    Platform.OS === "web" &&
+    !Capacitor.isNativePlatform() &&
+    typeof navigator !== "undefined" &&
+    /Android/i.test(navigator.userAgent);
   const [step, setStep] = useState<"email" | "otp">("email");
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
@@ -237,19 +241,16 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
 
           {!desktop ? privacyCard : null}
           {androidBrowser ? (
-            <View style={styles.installCard}>
-              <Text style={styles.installTitle}>Instala a app A Boleia</Text>
-              <Text style={styles.installText}>Descarrega a aplicação Android para abrir a Boleia como uma app.</Text>
-              <Pressable
-                accessibilityRole="link"
-                onPress={() => {
-                  if (typeof window !== "undefined") window.location.assign("/download/android");
-                }}
-                style={({ pressed }) => [styles.installButton, pressed && styles.pressed]}
-              >
-                <Text style={styles.installButtonText}>Descarregar app Android</Text>
-              </Pressable>
-            </View>
+            <Pressable
+              accessibilityRole="link"
+              accessibilityLabel="Descarregar a app Android"
+              onPress={() => {
+                if (typeof window !== "undefined") window.location.assign("/download/android");
+              }}
+              style={({ pressed }) => [styles.installLink, pressed && styles.pressed]}
+            >
+              <Text style={styles.installLinkText}>Descarregar a app Android</Text>
+            </Pressable>
           ) : null}
         </View>
       </ScrollView>
@@ -357,21 +358,6 @@ const styles = StyleSheet.create({
   },
   privacyTitle: { ...theme.typography.smallStrong, color: theme.colors.primaryDark, marginBottom: theme.spacing.xs },
   privacyText: { ...theme.typography.small, fontSize: 12 },
-  installCard: {
-    backgroundColor: theme.colors.primaryDark,
-    borderRadius: theme.radius.card,
-    padding: theme.spacing.lg,
-    marginBottom: theme.spacing.lg,
-  },
-  installTitle: { ...theme.typography.smallStrong, color: theme.colors.onPrimary, marginBottom: theme.spacing.xs },
-  installText: { ...theme.typography.small, color: theme.colors.primarySoft, marginBottom: theme.spacing.md },
-  installButton: {
-    minHeight: 44,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: theme.radius.md,
-    backgroundColor: theme.colors.primary,
-    paddingHorizontal: theme.spacing.lg,
-  },
-  installButtonText: { ...theme.typography.smallStrong, color: theme.colors.onPrimary },
+  installLink: { alignSelf: "center", paddingVertical: theme.spacing.sm, marginBottom: theme.spacing.lg },
+  installLinkText: { ...theme.typography.smallStrong, color: theme.colors.primary, textDecorationLine: "underline" },
 });
