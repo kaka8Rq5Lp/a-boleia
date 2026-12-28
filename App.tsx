@@ -83,8 +83,8 @@ type Overlay =
 
 interface PublishBlock {
   reason: string;
-  resolveBlockedLabel: string;
-  action: () => void;
+  resolveBlockedLabel?: string;
+  action?: () => void;
 }
 
 const defaultFilters = (): SearchFilters => ({
@@ -716,9 +716,7 @@ export default function App() {
     if (!roleAllowsPublish) {
       publishBlock = {
         reason:
-          "A tua conta está definida como passageiro. Muda o tipo de conta para motorista ou passageiro e motorista para poderes publicar boleias.",
-        resolveBlockedLabel: "Editar perfil",
-        action: () => openRootOverlay({ kind: "edit_profile" }),
+          "A tua conta está definida como passageiro e o tipo de conta não pode ser alterado. Para publicares boleias, cria uma nova conta de motorista.",
       };
     } else if (v.status === "pending") {
       publishBlock = {

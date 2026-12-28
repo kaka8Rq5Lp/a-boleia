@@ -54,11 +54,15 @@ interface UploadedSlot {
 
 export function VerificationScreen({ user, vehicle, defaultLevel, onBack, onSubmit }: VerificationScreenProps) {
   const previous = user.verification;
-  const upgradeToDriver = previous.status === "approved" && previous.level === "passenger";
+  const canChooseLevel = user.role === "both";
+  const upgradeToDriver =
+    canChooseLevel && previous.status === "approved" && previous.level === "passenger";
   const [level, setLevel] = useState<VerificationLevel>(() => {
+    if (user.role === "passenger") return "passenger";
+    if (user.role === "driver") return "driver";
     if (upgradeToDriver) return "driver";
     if (defaultLevel) return defaultLevel;
-    return user.role === "passenger" ? "passenger" : "driver";
+    return "driver";
   });
 
   const [images, setImages] = useState<Partial<Record<SlotKey, UploadedSlot>>>(() =>
@@ -196,40 +200,43 @@ export function VerificationScreen({ user, vehicle, defaultLevel, onBack, onSubm
 
         <View style={styles.card}>
           <Text style={styles.cardTitle}>Tipo de verificação</Text>
-          {upgradeToDriver ? (
+          {!canChooseLevel ? (
+            <>
+              <Text style={styles.paragraph}>
+                {user.role === "driver" ? "Verificação de motorista" : "Verificação de passageiro"}
+              </Text>
+              <Text style={styles.hint}>
+                {user.role === "driver"
+                  ? "Para publicar boleias: BI, selfie, carta de condução e documentos do veículo."
+                  : "Para reservar lugares: BI, selfie e foto de perfil."}
+              </Text>
+            </>
+          ) : upgradeToDriver ? (
             <Text style={styles.paragraph}>
               A tua verificação de passageiro já está aprovada. Para começares a publicar boleias, envia agora a carta
               de condução e os dados do veículo.
             </Text>
           ) : (
-            <>
-              <OptionSelector<VerificationLevel>
-                layout="column"
-                options={[
-                  {
-                    value: "passenger",
-                    label: "Passageiro",
-                    description: "Para reservar lugares: BI, selfie e foto de perfil.",
-                  },
-                  {
-                    value: "driver",
-                    label: "Motorista",
-                    description: "Para publicar e reservar: BI, selfie, carta de condução e documentos do veículo.",
-                  },
-                ]}
-                value={level}
-                onChange={(value) => {
-                  setLevel(value);
-                  if (error) setError("");
-                }}
-              />
-              {needsDriverDocs && user.role === "passenger" ? (
-                <Text style={styles.hint}>
-                  A tua conta está registada como passageiro. Depois de a verificação ser aprovada, muda o tipo de conta
-                  para motorista ou ambos no perfil para publicares boleias.
-                </Text>
-              ) : null}
-            </>
+            <OptionSelector<VerificationLevel>
+              layout="column"
+              options={[
+                {
+                  value: "passenger",
+                  label: "Passageiro",
+                  description: "Para reservar lugares: BI, selfie e foto de perfil.",
+                },
+                {
+                  value: "driver",
+                  label: "Motorista",
+                  description: "Para publicar boleias: BI, selfie, carta de condução e documentos do veículo.",
+                },
+              ]}
+              value={level}
+              onChange={(value) => {
+                setLevel(value);
+                if (error) setError("");
+              }}
+            />
           )}
         </View>
 

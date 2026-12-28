@@ -202,7 +202,18 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
       }
       const role = body.role === undefined ? current.role : body.role;
       if (!["passenger", "driver", "both"].includes(role)) {
-        throw unprocessable("Seleciona o tipo de conta: passageiro, motorista ou ambos.", "invalid_role");
+        throw unprocessable("Seleciona o tipo de conta: passageiro ou motorista.", "invalid_role");
+      }
+      const profileWasComplete = isProfileComplete(current);
+      if (!profileWasComplete) {
+        if (role === "both") {
+          throw unprocessable("Na primeira entrada escolhe apenas passageiro ou motorista.", "invalid_role");
+        }
+      } else if (role !== current.role) {
+        throw unprocessable(
+          "O tipo de conta escolhido no primeiro acesso não pode ser alterado. Para usares a app com outro tipo de conta, cria uma nova conta.",
+          "role_locked",
+        );
       }
       let photoUrl = current.photo_url;
       if (body.photo_url !== undefined) {
@@ -912,6 +923,14 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
       }
       const level = body.level === "driver" ? "driver" : body.level === "passenger" ? "passenger" : null;
       if (!level) throw unprocessable("Seleciona o tipo de verificação: passageiro ou motorista.", "invalid_level");
+      if ((me.role === "passenger" && level !== "passenger") || (me.role === "driver" && level !== "driver")) {
+        throw unprocessable(
+          me.role === "passenger"
+            ? "A tua conta é de passageiro e o tipo de conta não pode ser alterado. Para pedires verificação de motorista, cria uma nova conta de motorista."
+            : "A tua conta é de motorista e o tipo de conta não pode ser alterado. Para pedires verificação de passageiro, cria uma nova conta de passageiro.",
+          "role_locked",
+        );
+      }
       const isUpgradeToDriver = currentStatus === "approved" && me.verification_level === "passenger" && level === "driver";
       if (currentStatus === "approved" && !isUpgradeToDriver) {
         throw conflict("A tua verificação já está aprovada.", "verification_approved");

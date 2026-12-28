@@ -109,7 +109,7 @@ O código OTP nunca é devolvido pela API. Sem gateway, o OTP só aparece nos lo
 
 - **Backend sem dependências**: `node:http`, `node:sqlite`, `node:crypto`; reutiliza as regras de domínio de `src/domain/carpooling.ts` e `src/format.ts` via type stripping nativo do Node 24.
 - **Autenticação**: email normalizado + OTP de 6 dígitos (HMAC-SHA256, TTL 10 min, cooldown 60 s, máx. 5/hora, 5 tentativas). O telefone angolano é recolhido no perfil. Sessões bearer com token SHA-256 e TTL 30 dias.
-- **Verificação**: BI + selfie (passageiro); carta de condução + documento do veículo + dados do veículo (motorista). Revisão manual por administrador; validade 12 meses; passageiro aprovado pode pedir upgrade para motorista.
+- **Verificação**: BI + selfie (passageiro); carta de condução + documento do veículo + dados do veículo (motorista). Revisão manual por administrador; validade 12 meses. O tipo de conta escolhido no primeiro acesso é definitivo; para usar a app com outro tipo é necessário criar outra conta.
 - **Geo**: Nominatim (restrito a Angola, throttle 1,1 s, cache em SQLite) + OSRM para distâncias/durações/polylines reais. Falhas devolvem erro — nada é simulado.
 - **Uploads**: `POST /api/uploads` (base64 JPG/PNG/WebP, validação por magic bytes, máx. 4 MB) para fotos de perfil, documentos e veículo.
 - **Estado**: `GET /api/state` devolve um snapshot completo; a app faz polling de 4 s quando ativa e um refresh forçado após cada ação.
@@ -119,12 +119,12 @@ O código OTP nunca é devolvido pela API. Sem gateway, o OTP só aparece nos lo
 ## Testes e validação
 
 ```sh
-npm test               # 9 testes de integração da API (fluxo real completo)
+npm test               # 11 testes de integração da API (fluxo real completo)
 npm run typecheck      # tsc --noEmit
 npm run export:web     # build web estático (dist/)
 ```
 
-Os testes arranam um servidor real em porta aleatória com base de dados temporária e cobrem: registo/OTP/onboarding, publicação com geocodificação, reserva com preço proporcional, chat, marcação de pagamento, conclusão, avaliação, cancelamentos, boleia partida e upgrade passageiro→motorista.
+Os testes arranam um servidor real em porta aleatória com base de dados temporária e cobrem: registo/OTP/onboarding, publicação com geocodificação, reserva com preço proporcional, chat, marcação de pagamento, conclusão, avaliação, cancelamentos, boleia partida e bloqueio de alteração do tipo de conta.
 
 > Nota: por trás de um proxy corporativo, os testes que usam serviços externos podem precisar de `NODE_USE_ENV_PROXY=1`.
 

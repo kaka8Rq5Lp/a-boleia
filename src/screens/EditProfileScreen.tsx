@@ -34,7 +34,6 @@ export interface EditProfileScreenProps {
 export function EditProfileScreen({ user, onBack, onSave }: EditProfileScreenProps) {
   const [fullName, setFullName] = useState(user.full_name);
   const [gender, setGender] = useState<Gender>(user.gender);
-  const [role, setRole] = useState<UserRole>(user.role);
   const [photoLocalUri, setPhotoLocalUri] = useState(mediaUrl(user.photo_url));
   const [newPhotoUrl, setNewPhotoUrl] = useState<string | undefined>(undefined);
   const [photoBusy, setPhotoBusy] = useState(false);
@@ -71,7 +70,7 @@ export function EditProfileScreen({ user, onBack, onSave }: EditProfileScreenPro
       const message = await onSave({
         full_name: name,
         gender,
-        role,
+        role: user.role,
         ...(newPhotoUrl ? { photo_url: newPhotoUrl } : {}),
       });
       if (message) setError(message);
@@ -133,16 +132,17 @@ export function EditProfileScreen({ user, onBack, onSave }: EditProfileScreenPro
 
         <View style={styles.card}>
           <Text style={styles.cardTitle}>Tipo de conta</Text>
-          <OptionSelector<UserRole>
-            layout="column"
-            options={[
-              { value: "passenger", label: "Passageiro", description: "Reservar lugares em boleias." },
-              { value: "driver", label: "Motorista", description: "Publicar boleias no meu veículo." },
-              { value: "both", label: "Passageiro e motorista", description: "Reservar e publicar boleias." },
-            ]}
-            value={role}
-            onChange={setRole}
-          />
+          <Text style={styles.lockedRole}>
+            {user.role === "driver"
+              ? "Motorista"
+              : user.role === "passenger"
+                ? "Passageiro"
+                : "Passageiro e motorista"}
+          </Text>
+          <Text style={styles.note}>
+            O tipo de conta escolhido no primeiro acesso não pode ser alterado. Para usares a app com outro tipo de
+            conta, cria uma nova conta.
+          </Text>
           <Text style={styles.note}>
             Publicar boleias exige verificação de motorista aprovada. Reservar exige verificação de passageiro
             aprovada.
@@ -194,6 +194,7 @@ const styles = StyleSheet.create({
   cardTitle: { ...theme.typography.section, marginBottom: theme.spacing.lg },
   fieldLabel: { ...theme.typography.smallStrong, color: theme.colors.text, marginBottom: theme.spacing.sm },
   phoneNote: { ...theme.typography.small, fontSize: 12, marginTop: theme.spacing.md },
+  lockedRole: { ...theme.typography.bodyStrong, color: theme.colors.primaryDark },
   note: { ...theme.typography.small, fontSize: 12, marginTop: theme.spacing.md },
   error: { ...theme.typography.smallStrong, color: theme.colors.danger, textAlign: "center", marginBottom: theme.spacing.md },
 });

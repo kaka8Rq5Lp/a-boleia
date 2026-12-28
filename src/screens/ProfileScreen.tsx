@@ -74,7 +74,7 @@ export function ProfileScreen({
   if (verification.status === "not_submitted") ctaLabel = "Submeter verificação";
   else if (verification.status === "rejected") ctaLabel = "Corrigir e submeter novamente";
   else if (verification.status === "expired") ctaLabel = "Renovar verificação";
-  else if (verification.status === "approved" && verification.level === "passenger") ctaLabel = "Pedir verificação de motorista";
+  else if (verification.status === "approved" && verification.level === "passenger" && user.role === "both") ctaLabel = "Pedir verificação de motorista";
 
   const rejection = verification.status === "rejected" ? rejectionReasonLabel(verification.rejection_reason) : "";
 

@@ -36,7 +36,7 @@ export function OnboardingScreen({ user, onComplete, onLogout }: OnboardingScree
   const [fullName, setFullName] = useState("");
   const [phoneDigits, setPhoneDigits] = useState(user.phone.replace(/^\+244/, ""));
   const [gender, setGender] = useState<Gender | null>(null);
-  const [role, setRole] = useState<UserRole>("passenger");
+  const [role, setRole] = useState<UserRole | null>(null);
   const [photo, setPhoto] = useState<{ localUri: string; url: string } | null>(null);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -73,6 +73,10 @@ export function OnboardingScreen({ user, onComplete, onLogout }: OnboardingScree
     }
     if (!gender) {
       setError("Seleciona o teu género.");
+      return;
+    }
+    if (!role) {
+      setError("Escolhe como vais usar a A Boleia: passageiro ou motorista.");
       return;
     }
     if (!photo) {
@@ -179,7 +183,6 @@ export function OnboardingScreen({ user, onComplete, onLogout }: OnboardingScree
             options={[
               { value: "passenger", label: "Passageiro", description: "Quero reservar lugares em boleias." },
               { value: "driver", label: "Motorista", description: "Quero publicar boleias no meu veículo." },
-              { value: "both", label: "Passageiro e motorista", description: "Quero reservar e também publicar boleias." },
             ]}
             value={role}
             onChange={(value) => {
@@ -188,8 +191,8 @@ export function OnboardingScreen({ user, onComplete, onLogout }: OnboardingScree
             }}
           />
           <Text style={styles.note}>
-            Podes alterar esta opção mais tarde no teu perfil. Para reservar ou publicar precisas de concluir a
-            verificação de identidade.
+            Esta escolha é definitiva e não pode ser alterada mais tarde. Se precisares de usar a app como passageiro e
+            motorista, cria outra conta. Para reservar ou publicar precisas de concluir a verificação de identidade.
           </Text>
         </View>
 

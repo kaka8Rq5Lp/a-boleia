@@ -223,7 +223,7 @@ test("A Boleia API — fluxo real completo", async (t) => {
 
     const patched = await call("PATCH", "/api/me", {
       token,
-      body: { full_name: "Ana Silva", gender: "female", role: "both", photo_url: upload.data.url },
+      body: { full_name: "Ana Silva", gender: "female", role: "passenger", photo_url: upload.data.url },
     });
     assert.equal(patched.status, 200);
     assert.equal(patched.data.profile_complete, true);
@@ -272,6 +272,18 @@ test("A Boleia API — fluxo real completo", async (t) => {
       body: { data_base64: PNG_BASE64, mime_type: "image/png" },
     });
     assert.equal(upload.status, 201, JSON.stringify(upload.data));
+    const bothOnboarding = await call("PATCH", "/api/me", {
+      token: verified.data.token,
+      body: {
+        phone: "923 000 010",
+        full_name: "Novo Utilizador",
+        gender: "male",
+        role: "both",
+        photo_url: upload.data.url,
+      },
+    });
+    assert.equal(bothOnboarding.status, 422, JSON.stringify(bothOnboarding.data));
+    assert.equal(bothOnboarding.data.code, "invalid_role");
     const completed = await call("PATCH", "/api/me", {
       token: verified.data.token,
       body: {
@@ -286,10 +298,22 @@ test("A Boleia API — fluxo real completo", async (t) => {
     assert.equal(completed.data.profile_complete, true);
     assert.equal(completed.data.user.phone, "+244923000010");
     assert.equal(completed.data.user.email_verified, true);
+    const lockedRole = await call("PATCH", "/api/me", {
+      token: verified.data.token,
+      body: { role: "driver" },
+    });
+    assert.equal(lockedRole.status, 422, JSON.stringify(lockedRole.data));
+    assert.equal(lockedRole.data.code, "role_locked");
+    const lockedBoth = await call("PATCH", "/api/me", {
+      token: verified.data.token,
+      body: { role: "both" },
+    });
+    assert.equal(lockedBoth.status, 422, JSON.stringify(lockedBoth.data));
+    assert.equal(lockedBoth.data.code, "role_locked");
   });
 
   // Main actors
-  const driver = await register({ phone: "923 100 001", name: "Carlos Motorista", role: "both" });
+  const driver = await register({ phone: "923 100 001", name: "Carlos Motorista", role: "driver" });
   const passenger = await register({ phone: "923 100 002", name: "Beatriz Passageira", role: "passenger" });
   const admin = await register({ phone: "923 100 003", name: "Administradora", role: "passenger" });
   db.prepare("UPDATE users SET is_admin = 1 WHERE user_id = ?").run(admin.userId);
@@ -730,7 +754,7 @@ test("A Boleia API — fluxo real completo", async (t) => {
     assert.equal(me.data.user.verification.status, "pending");
   });
 
-  await t.test("boleia já partida não aceita reservas; pagamento confirmável após conclusão; upgrade para motorista", async () => {
+  await t.test("boleia já partida não aceita reservas; pagamento confirmável após conclusão; tipo de conta bloqueado", async () => {
     const late = await register({ phone: "923 100 008", name: "Gina Passageira", role: "passenger" });
     const verification = await submitVerification(late.token, { level: "passenger" });
     await call("POST", `/api/admin/verifications/${verification.data.verification_id}/review`, {
@@ -798,20 +822,11 @@ test("A Boleia API — fluxo real completo", async (t) => {
     // An approved passenger cannot resubmit passenger verification...
     const redundant = await submitVerification(passenger.token, { level: "passenger" });
     assert.equal(redundant.status, 409);
-    // ...but can request a driver verification upgrade.
+    // ...nor request driver verification: the account type is locked.
     const upgrade = await submitVerification(passenger.token, { level: "driver" });
-    assert.equal(upgrade.status, 201, JSON.stringify(upgrade.data));
-    const approveUpgrade = await call("POST", `/api/admin/verifications/${upgrade.data.verification_id}/review`, {
-      token: admin.token,
-      body: { action: "approve" },
-    });
-    assert.equal(approveUpgrade.status, 200, JSON.stringify(approveUpgrade.data));
-    const passengerMe = await call("GET", "/api/me", { token: passenger.token });
-    assert.equal(passengerMe.data.user.verification.level, "driver");
-    assert.equal(passengerMe.data.user.verification.license_verified, true);
-    assert.equal(passengerMe.data.user.verification.vehicle_doc_verified, true);
-    assert.equal(passengerMe.data.vehicle.brand, "Toyota");
-    // Role is still "passenger", so publishing remains blocked until the role is changed.
+    assert.equal(upgrade.status, 422, JSON.stringify(upgrade.data));
+    assert.equal(upgrade.data.code, "role_locked");
+    // Publishing remains blocked for a passenger.
     const publishDenied = await call("POST", "/api/rides", {
       token: passenger.token,
       body: {
@@ -824,21 +839,21 @@ test("A Boleia API — fluxo real completo", async (t) => {
       },
     });
     assert.equal(publishDenied.status, 403);
-    // Changing the role to "both" then allows publishing.
-    const roleChange = await call("PATCH", "/api/me", { token: passenger.token, body: { role: "both" } });
-    assert.equal(roleChange.status, 200, JSON.stringify(roleChange.data));
-    const publishAllowed = await call("POST", "/api/rides", {
-      token: passenger.token,
-      body: {
-        origin_name: "Talatona",
-        destination_name: "Mutamba",
-        date: futureDateLabel(4),
-        time: "10:00",
-        seats: 2,
-        price_kz: 1000,
-      },
-    });
-    assert.equal(publishAllowed.status, 201, JSON.stringify(publishAllowed.data));
+    // A passenger can never change role, not even to "both".
+    for (const nextRole of ["driver", "both"]) {
+      const attempt = await call("PATCH", "/api/me", { token: passenger.token, body: { role: nextRole } });
+      assert.equal(attempt.status, 422, JSON.stringify(attempt.data));
+      assert.equal(attempt.data.code, "role_locked");
+    }
+    // A driver cannot switch to passenger or "both", nor request passenger verification.
+    for (const nextRole of ["passenger", "both"]) {
+      const attempt = await call("PATCH", "/api/me", { token: driver.token, body: { role: nextRole } });
+      assert.equal(attempt.status, 422, JSON.stringify(attempt.data));
+      assert.equal(attempt.data.code, "role_locked");
+    }
+    const passengerVerification = await submitVerification(driver.token, { level: "passenger" });
+    assert.equal(passengerVerification.status, 422, JSON.stringify(passengerVerification.data));
+    assert.equal(passengerVerification.data.code, "role_locked");
   });
 
   await t.test("logout revoga a sessão", async () => {
