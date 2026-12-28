@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Capacitor } from "@capacitor/core";
 import {
   AppState as RNAppState,
   Pressable,
+  Platform,
   SafeAreaView,
   StatusBar,
   StyleSheet,
@@ -105,6 +107,14 @@ const EMPTY_RATINGS: Rating[] = [];
 const EMPTY_PROFILES: Record<string, PublicProfile> = {};
 const EMPTY_POPULAR: PopularRoute[] = [];
 const EMPTY_PENDING: PendingVerification[] = [];
+const ANDROID_INSTALL_PROMPT_DISMISSED_UNTIL_KEY = "a_boleia_android_install_prompt_dismissed_until";
+const ANDROID_INSTALL_PROMPT_SESSION_KEY = "a_boleia_android_install_prompt_shown";
+const ANDROID_INSTALL_PROMPT_DISMISS_MS = 24 * 60 * 60 * 1000;
+
+type InstalledRelatedApp = { id?: string; platform?: string };
+type NavigatorWithInstalledRelatedApps = Navigator & {
+  getInstalledRelatedApps?: () => Promise<InstalledRelatedApp[]>;
+};
 
 export default function App() {
   const [phase, setPhase] = useState<Phase>("booting");
@@ -115,6 +125,101 @@ export default function App() {
   const [syncError, setSyncError] = useState("");
   const [loggingOut, setLoggingOut] = useState(false);
   const [appActive, setAppActive] = useState<boolean>(() => RNAppState.currentState !== "background");
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || Capacitor.isNativePlatform()) return;
+    if (typeof window === "undefined" || typeof navigator === "undefined" || !/Android/i.test(navigator.userAgent)) {
+      return;
+    }
+
+    let promptTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+
+    const offerAndroidInstall = async () => {
+      const getInstalledRelatedApps = (navigator as NavigatorWithInstalledRelatedApps).getInstalledRelatedApps;
+      if (getInstalledRelatedApps) {
+        try {
+          const relatedApps = await getInstalledRelatedApps.call(navigator);
+          const nativeAppInstalled = relatedApps.some((app) => app.platform === "play" && app.id === "ao.aboleia.app");
+          if (nativeAppInstalled) {
+            try {
+              window.localStorage.removeItem(ANDROID_INSTALL_PROMPT_DISMISSED_UNTIL_KEY);
+              window.sessionStorage.removeItem(ANDROID_INSTALL_PROMPT_SESSION_KEY);
+            } catch {
+              // Detection still suppresses the prompt if browser storage is unavailable.
+            }
+            return;
+          }
+        } catch {
+          // Browsers without installed-app detection continue with the install suggestion.
+        }
+      }
+
+      if (cancelled) return;
+
+      try {
+        const dismissedUntil = Number(window.localStorage.getItem(ANDROID_INSTALL_PROMPT_DISMISSED_UNTIL_KEY) || "0");
+        if (dismissedUntil > Date.now()) return;
+        if (window.sessionStorage.getItem(ANDROID_INSTALL_PROMPT_SESSION_KEY) === "1") return;
+      } catch {
+        return;
+      }
+
+      try {
+        window.sessionStorage.setItem(ANDROID_INSTALL_PROMPT_SESSION_KEY, "1");
+      } catch {
+        // The notification can still be shown if session storage is disabled.
+      }
+
+      promptTimer = setTimeout(() => {
+        if (cancelled || document.visibilityState === "hidden") return;
+        const dismissForOneDay = () => {
+          try {
+            window.localStorage.setItem(
+              ANDROID_INSTALL_PROMPT_DISMISSED_UNTIL_KEY,
+              String(Date.now() + ANDROID_INSTALL_PROMPT_DISMISS_MS),
+            );
+          } catch {
+            // The current browser session still prevents repeated prompts.
+          }
+        };
+
+        const showBrowserInstallPrompt = () => {
+          const installNow = window.confirm(
+            "Instala a app A Boleia no Android? Ao continuar, o browser descarrega o APK.",
+          );
+          dismissForOneDay();
+          if (installNow) window.location.assign("/download/android");
+        };
+
+        if ("Notification" in window && Notification.permission === "granted" && "serviceWorker" in navigator) {
+          void navigator.serviceWorker.ready
+            .then((registration) =>
+              registration.showNotification("Instala a app A Boleia", {
+                body: "Toca aqui para descarregar a aplicação Android.",
+                icon: "/icon.png",
+                badge: "/icon.png",
+                tag: "a-boleia-android-install",
+                data: { url: "/download/android" },
+              }),
+            )
+            .then(dismissForOneDay)
+            .catch(showBrowserInstallPrompt);
+          return;
+        }
+
+        // Browsers require a user gesture before asking for notification permission.
+        // The browser-owned dialog is the install prompt when OS notifications are unavailable.
+        showBrowserInstallPrompt();
+      }, 900);
+    };
+
+    void offerAndroidInstall();
+    return () => {
+      cancelled = true;
+      if (promptTimer) clearTimeout(promptTimer);
+    };
+  }, []);
 
   const [tab, setTab] = useState<TabId>("home");
   const [stack, setStack] = useState<Overlay[]>([]);

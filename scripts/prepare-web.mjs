@@ -24,11 +24,12 @@ const manifest = {
   icons: [
     { src: "/icon.png", sizes: "any", type: "image/png", purpose: "any maskable" },
   ],
+  related_applications: [{ platform: "play", id: "ao.aboleia.app" }],
 };
 
 await fs.writeFile(path.join(dist, "manifest.webmanifest"), `${JSON.stringify(manifest, null, 2)}\n`);
 
-const serviceWorker = `const CACHE_NAME = "a-boleia-shell-v1";
+const serviceWorker = `const CACHE_NAME = "a-boleia-shell-v2";
 const APP_SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon.png"];
 
 self.addEventListener("install", (event) => {
@@ -56,6 +57,17 @@ self.addEventListener("fetch", (event) => {
     }
     return response;
   })));
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const requestedPath = event.notification.data && event.notification.data.url;
+  const target = new URL(requestedPath === "/download/android" ? requestedPath : "/download/android", self.location.origin).href;
+  event.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+    const appClient = clients.find((client) => new URL(client.url).origin === self.location.origin);
+    if (appClient) return appClient.navigate(target).then((client) => client && client.focus());
+    return self.clients.openWindow(target);
+  }));
 });
 `;
 

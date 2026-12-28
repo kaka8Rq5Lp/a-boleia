@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from "react";
-import { Capacitor } from "@capacitor/core";
 import {
   KeyboardAvoidingView,
   Platform,
@@ -29,11 +28,6 @@ interface OtpRequestResult {
 export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
   const { width } = useWindowDimensions();
   const desktop = Platform.OS === "web" && width >= 900;
-  const androidBrowser =
-    Platform.OS === "web" &&
-    !Capacitor.isNativePlatform() &&
-    typeof navigator !== "undefined" &&
-    /Android/i.test(navigator.userAgent);
   const [step, setStep] = useState<"email" | "otp">("email");
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
@@ -240,18 +234,6 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
           </View>
 
           {!desktop ? privacyCard : null}
-          {androidBrowser ? (
-            <Pressable
-              accessibilityRole="link"
-              accessibilityLabel="Descarregar a app Android"
-              onPress={() => {
-                if (typeof window !== "undefined") window.location.assign("/download/android");
-              }}
-              style={({ pressed }) => [styles.installLink, pressed && styles.pressed]}
-            >
-              <Text style={styles.installLinkText}>Descarregar a app Android</Text>
-            </Pressable>
-          ) : null}
         </View>
       </ScrollView>
     </KeyboardAvoidingView>
@@ -358,6 +340,4 @@ const styles = StyleSheet.create({
   },
   privacyTitle: { ...theme.typography.smallStrong, color: theme.colors.primaryDark, marginBottom: theme.spacing.xs },
   privacyText: { ...theme.typography.small, fontSize: 12 },
-  installLink: { alignSelf: "center", paddingVertical: theme.spacing.sm, marginBottom: theme.spacing.lg },
-  installLinkText: { ...theme.typography.smallStrong, color: theme.colors.primary, textDecorationLine: "underline" },
 });
