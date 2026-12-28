@@ -1090,6 +1090,7 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
     ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -1117,7 +1118,7 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
     res.writeHead(200, {
       "Content-Type": STATIC_TYPES[ext] ?? "application/octet-stream",
       "Content-Length": data.length,
-      "Cache-Control": rel === "index.html" ? "no-store" : "public, max-age=86400",
+      "Cache-Control": rel === "index.html" || rel === "sw.js" ? "no-store" : "public, max-age=86400",
       "X-Content-Type-Options": "nosniff",
     });
     res.end(data);

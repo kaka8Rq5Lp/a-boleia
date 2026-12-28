@@ -25,16 +25,29 @@ npm run android    # emulador Android (usa http://10.0.2.2:4000 por defeito)
 npm run ios        # simulador iOS (macOS)
 ```
 
-### Abrir no telemóvel pelo IP do PC
+### Web instalável no iPhone
 
-Liga o PC e o telemóvel à mesma Wi-Fi. Atualiza a versão web quando mudares o código e inicia o servidor local:
+Gera a versão web e publica `dist/` num domínio HTTPS. O alojamento deve encaminhar `/api` e `/uploads` para o backend. No iPhone, abre o domínio no Safari e escolhe **Partilhar → Adicionar ao ecrã principal**. A web usa o próprio domínio para a API e inclui manifesto, ícone, área segura e cache do ecrã inicial.
+
+Para uma pré-visualização local no PC:
 
 ```sh
 npm run phone:build
 npm run phone
 ```
 
-Depois abre `http://<IP-do-PC>` no navegador do telemóvel. A app usa a API configurada em `.env`; para um telemóvel físico, aponta `EXPO_PUBLIC_API_URL` ao IP do PC e à porta `4000`.
+Esta pré-visualização não é a instalação final do iPhone; a instalação PWA requer HTTPS.
+
+### Android nativo
+
+Os perfis EAS geram um APK para instalação e testes internos e um AAB para publicação na Google Play:
+
+```sh
+npm run android:apk       # APK instalável
+npm run android:aab       # AAB para Google Play
+```
+
+Os builds Android usam por defeito a API HTTPS já publicada em Render. Se mudares de backend, define `EXPO_PUBLIC_API_URL` nos ambientes **preview** e **production** do projecto EAS. O projecto também precisa de estar ligado a uma conta Expo/EAS.
 
 Em desenvolvimento, sem envio de email configurado, o código OTP é impresso no log do servidor.
 
@@ -72,7 +85,7 @@ Também podes rever verificações na própria app: Perfil → Administração (
 
 Copia `.env.example` para `.env` e ajusta:
 
-- `EXPO_PUBLIC_API_URL` — URL da API. Por defeito: `http://10.0.2.2:4000` no emulador Android e `http://localhost:4000` nos restantes. Num telemóvel físico com Expo Go usa o IP da máquina na rede local (ex.: `http://192.168.1.50:4000`); em produção usa HTTPS (ex.: `https://api.aboleia.ao`).
+- `EXPO_PUBLIC_API_URL` — URL opcional para substituir a API. A web usa o próprio domínio; o Android usa `https://a-boleia.onrender.com`.
 
 ### Servidor (`server/.env`, copia de `server/.env.example`)
 
@@ -144,4 +157,4 @@ npx eas build -p android      # requer conta Expo/EAS
 npx eas build -p ios
 ```
 
-Para produção: serve a API em HTTPS (ex.: atrás de um proxy reverso com Let's Encrypt), define `PUBLIC_BASE_URL` e `CORS_ORIGIN`, usa um `OTP_SECRET` aleatório longo, monta volumes persistentes para `data/` e `uploads/` e configura um gateway SMS real. As notificações push exigem uma conta EAS/FCM e não estão incluídas nesta versão.
+Para produção: serve a API em HTTPS, define `PUBLIC_BASE_URL` e `CORS_ORIGIN`, usa um `OTP_SECRET` aleatório longo, monta volumes persistentes para `data/` e `uploads/` e configura um gateway real de SMS/email. A web usa o domínio publicado e o Android usa a API Render por defeito. As notificações push exigem uma conta EAS/FCM e não estão incluídas nesta versão.

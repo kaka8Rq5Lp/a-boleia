@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const webRoot = path.join(projectRoot, "dist");
-const port = Number(process.env.PHONE_PORT || 80);
+const port = Number(process.env.PHONE_PORT || 8080);
+const apiOrigin = new URL(process.env.API_ORIGIN || "http://127.0.0.1:4000");
 
 const contentTypes = {
   ".css": "text/css; charset=utf-8",
@@ -21,9 +22,38 @@ const contentTypes = {
   ".webp": "image/webp",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 
 const server = http.createServer(async (request, response) => {
+  let requestUrl;
+  try {
+    requestUrl = new URL(request.url, "http://localhost");
+  } catch {
+    response.writeHead(400);
+    response.end("Pedido inválido.");
+    return;
+  }
+
+  if (requestUrl.pathname === "/health" || requestUrl.pathname.startsWith("/api/") || requestUrl.pathname.startsWith("/uploads/")) {
+    const headers = { ...request.headers, host: apiOrigin.host };
+    delete headers.connection;
+    const upstream = http.request(
+      new URL(requestUrl.pathname + requestUrl.search, apiOrigin),
+      { method: request.method, headers },
+      (upstreamResponse) => {
+        response.writeHead(upstreamResponse.statusCode || 502, upstreamResponse.headers);
+        upstreamResponse.pipe(response);
+      },
+    );
+    upstream.on("error", () => {
+      if (!response.headersSent) response.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ error: "A API local não está disponível." }));
+    });
+    request.pipe(upstream);
+    return;
+  }
+
   if (request.method !== "GET" && request.method !== "HEAD") {
     response.writeHead(405, { Allow: "GET, HEAD" });
     response.end();
@@ -32,7 +62,7 @@ const server = http.createServer(async (request, response) => {
 
   let pathname;
   try {
-    pathname = decodeURIComponent(new URL(request.url, "http://localhost").pathname);
+    pathname = decodeURIComponent(requestUrl.pathname);
   } catch {
     response.writeHead(400);
     response.end("Pedido inválido.");
@@ -76,7 +106,7 @@ const server = http.createServer(async (request, response) => {
 });
 
 server.listen(port, "0.0.0.0", () => {
-  console.log(`App web disponível na rede local: http://<IP-do-PC>${port === 80 ? "" : `:${port}`}`);
+  console.log(`App web disponível na rede local: http://<IP-do-PC>:${port}`);
   console.log(`Ficheiros servidos de: ${webRoot}`);
 });
 

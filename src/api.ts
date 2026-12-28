@@ -2,11 +2,17 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Platform } from "react-native";
 
 const DEFAULT_API_URL = Platform.OS === "android" ? "http://10.0.2.2:4000" : "http://localhost:4000";
+const PUBLIC_API_URL = "https://a-boleia.onrender.com";
 
 function defaultApiUrl(): string {
   if (Platform.OS === "web" && typeof window !== "undefined" && window.location?.origin) {
+    if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") {
+      return "http://localhost:4000";
+    }
     return window.location.origin;
   }
+  if (Platform.OS === "android" && __DEV__) return DEFAULT_API_URL;
+  if (Platform.OS !== "web") return PUBLIC_API_URL;
   return DEFAULT_API_URL;
 }
 

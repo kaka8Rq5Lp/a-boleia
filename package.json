@@ -13,8 +13,10 @@
     "server:dev": "node --env-file-if-exists=server/.env --watch server/index.mjs",
     "cli": "node --env-file-if-exists=server/.env server/cli.mjs",
     "test": "node --test server/test/api.test.mjs",
-    "export:web": "expo export --platform web",
-    "phone:build": "expo export --platform web",
+    "export:web": "node scripts/export-web.mjs",
+    "phone:build": "node scripts/export-web.mjs",
+    "android:apk": "npx eas-cli build --platform android --profile preview",
+    "android:aab": "npx eas-cli build --platform android --profile production",
     "phone": "node server/phone-web.mjs"
   },
   "dependencies": {
@@ -30,6 +32,7 @@
   },
   "devDependencies": {
     "@types/react": "~19.3.0",
+    "eas-cli": "^28.5.0",
     "typescript": "~6.0.3"
   }
 }
