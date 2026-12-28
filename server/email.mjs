@@ -6,7 +6,7 @@ export function createEmailSender({
   senderEmail = "",
   senderName = "A Boleia",
   log = console.log,
-  allowDevelopmentLog = process.env.NODE_ENV !== "production",
+  allowDevelopmentLog = process.env.NODE_ENV !== "production" && process.env.RENDER !== "true",
 } = {}) {
   const configured = Boolean(apiKey && senderEmail);
 
