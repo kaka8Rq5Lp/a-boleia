@@ -1151,6 +1151,14 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
 
     try {
       const method = req.method === "HEAD" ? "GET" : req.method;
+      if (method === "GET" && url.pathname === "/download/android") {
+        res.writeHead(302, {
+          Location: "https://github.com/kaka8Rq5Lp/a-boleia/releases/latest/download/A-Boleia.apk",
+          "Cache-Control": "no-store",
+        });
+        res.end();
+        return;
+      }
       if (method === "GET" && url.pathname.startsWith("/uploads/")) {
         serveUpload(decodeURIComponent(url.pathname.slice("/uploads/".length)), res);
         return;

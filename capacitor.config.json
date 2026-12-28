@@ -1,0 +1,13 @@
+{
+  "appId": "ao.aboleia.app",
+  "appName": "A Boleia",
+  "webDir": "dist",
+  "backgroundColor": "#0F1F1A",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#F6F7F6"
+  }
+}

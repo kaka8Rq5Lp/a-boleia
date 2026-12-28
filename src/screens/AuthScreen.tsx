@@ -6,6 +6,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from "react-native";
 import type { AuthSessionResponse } from "../domain/carpooling";
@@ -25,6 +26,10 @@ interface OtpRequestResult {
 }
 
 export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
+  const { width } = useWindowDimensions();
+  const desktop = Platform.OS === "web" && width >= 900;
+  const androidBrowser =
+    Platform.OS === "web" && typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
   const [step, setStep] = useState<"email" | "otp">("email");
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
@@ -109,119 +114,143 @@ export function AuthScreen({ notice = "", onAuthenticated }: AuthScreenProps) {
     setCooldownUntil(0);
   };
 
+  const privacyCard = (
+    <View style={styles.privacyCard}>
+      <Text style={styles.privacyTitle}>Privacidade à séria</Text>
+      <Text style={styles.privacyText}>
+        O teu email serve para entrar na conta. Nomes completos e contactos nunca são mostrados nas
+        boleias, na pesquisa nem no chat privado.
+      </Text>
+    </View>
+  );
+
   return (
     <KeyboardAvoidingView style={styles.root} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-      <ScrollView contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
-        <View style={styles.hero}>
-          <View style={styles.heroGlow} />
-          <View style={styles.brandRow}>
-            <View style={styles.brandMark}>
-              <Text style={styles.brandMarkText}>B</Text>
-            </View>
-            <Text style={styles.brandName}>A Boleia</Text>
-          </View>
-          <Text style={styles.heroEyebrow}>BOLEIA PARTILHADA · ANGOLA</Text>
-          <Text style={styles.heroTitle}>
-            {step === "email" ? "Entra com o teu email" : "Confirma o teu código"}
-          </Text>
-          <Text style={styles.heroSubtitle}>
-            {step === "email"
-              ? "Vais receber um código de 6 dígitos por email. Não precisas de palavra-passe."
-              : "Introduz o código que enviámos por email para entrares na tua conta."}
-          </Text>
-        </View>
-
-        <View style={styles.card}>
-          {notice && step === "email" ? <Text style={styles.notice}>{notice}</Text> : null}
-
-          {step === "email" ? (
-            <>
-              <TextInputField
-                label="Endereço de email"
-                value={email}
-                onChangeText={(text) => {
-                  setEmail(text.slice(0, 254));
-                  if (error) setError("");
-                }}
-                placeholder="nome@exemplo.com"
-                keyboardType="email-address"
-                autoCapitalize="none"
-                autoComplete="email"
-                maxLength={254}
-                hint="O código de acesso será enviado para este endereço."
-                error={error || undefined}
-                returnKeyType="done"
-                onSubmitEditing={() => {
-                  void requestOtp(false);
-                }}
-              />
-              <PrimaryButton
-                label={busy ? "A enviar código..." : "Receber código por email"}
-                icon="✉"
-                onPress={() => {
-                  void requestOtp(false);
-                }}
-                disabled={busy || !emailValid}
-              />
-            </>
-          ) : (
-            <>
-              {info ? <Text style={styles.info}>{info}</Text> : null}
-              <TextInputField
-                label="Código de 6 dígitos"
-                value={code}
-                onChangeText={(text) => {
-                  setCode(text.replace(/\D/g, "").slice(0, 6));
-                  if (error) setError("");
-                }}
-                placeholder="000000"
-                keyboardType="number-pad"
-                autoComplete="one-time-code"
-                maxLength={6}
-                error={error || undefined}
-                returnKeyType="done"
-                onSubmitEditing={() => {
-                  void verifyOtp();
-                }}
-              />
-              <PrimaryButton
-                label={busy ? "A confirmar..." : "Confirmar código"}
-                onPress={() => {
-                  void verifyOtp();
-                }}
-                disabled={busy || code.length !== 6}
-              />
-              <View style={styles.otpActions}>
-                <PrimaryButton
-                  label={remainingSeconds > 0 ? `Reenviar em ${remainingSeconds}s` : "Reenviar código"}
-                  variant="outline"
-                  small
-                  onPress={() => {
-                    void requestOtp(true);
-                  }}
-                  disabled={busy || remainingSeconds > 0}
-                  style={styles.otpActionButton}
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Usar outro email"
-                  onPress={changeNumber}
-                  disabled={busy}
-                  style={({ pressed }) => [styles.linkButton, pressed && styles.pressed]}
-                >
-                  <Text style={styles.linkText}>Usar outro email</Text>
-                </Pressable>
+      <ScrollView contentContainerStyle={[styles.page, desktop && styles.desktopPage]} keyboardShouldPersistTaps="handled">
+        <View style={[styles.heroColumn, desktop && styles.desktopColumn]}>
+          <View style={[styles.hero, desktop && styles.desktopHero]}>
+            <View style={styles.heroGlow} />
+            <View style={styles.brandRow}>
+              <View style={styles.brandMark}>
+                <Text style={styles.brandMarkText}>B</Text>
               </View>
-            </>
-          )}
+              <Text style={styles.brandName}>A Boleia</Text>
+            </View>
+            <Text style={styles.heroEyebrow}>BOLEIA PARTILHADA · ANGOLA</Text>
+            <Text style={[styles.heroTitle, desktop && styles.desktopHeroTitle]}>
+              {step === "email" ? "Entra com o teu email" : "Confirma o teu código"}
+            </Text>
+            <Text style={styles.heroSubtitle}>
+              {step === "email"
+                ? "Vais receber um código de 6 dígitos por email. Não precisas de palavra-passe."
+                : "Introduz o código que enviámos por email para entrares na tua conta."}
+            </Text>
+          </View>
+          {desktop ? privacyCard : null}
         </View>
 
-        <View style={styles.privacyCard}>
-          <Text style={styles.privacyTitle}>Privacidade à séria</Text>
-          <Text style={styles.privacyText}>
-            O teu email serve para entrar na conta. Nomes completos e contactos nunca são mostrados nas
-            boleias, na pesquisa nem no chat privado.
-          </Text>
+        <View style={[styles.formColumn, desktop && styles.desktopColumn]}>
+          <View style={[styles.card, desktop && styles.desktopCard]}>
+            {notice && step === "email" ? <Text style={styles.notice}>{notice}</Text> : null}
+
+            {step === "email" ? (
+              <>
+                <TextInputField
+                  label="Endereço de email"
+                  value={email}
+                  onChangeText={(text) => {
+                    setEmail(text.slice(0, 254));
+                    if (error) setError("");
+                  }}
+                  placeholder="nome@exemplo.com"
+                  keyboardType="email-address"
+                  autoCapitalize="none"
+                  autoComplete="email"
+                  maxLength={254}
+                  hint="O código de acesso será enviado para este endereço."
+                  error={error || undefined}
+                  returnKeyType="done"
+                  onSubmitEditing={() => {
+                    void requestOtp(false);
+                  }}
+                />
+                <PrimaryButton
+                  label={busy ? "A enviar código..." : "Receber código por email"}
+                  icon="✉"
+                  onPress={() => {
+                    void requestOtp(false);
+                  }}
+                  disabled={busy || !emailValid}
+                />
+              </>
+            ) : (
+              <>
+                {info ? <Text style={styles.info}>{info}</Text> : null}
+                <TextInputField
+                  label="Código de 6 dígitos"
+                  value={code}
+                  onChangeText={(text) => {
+                    setCode(text.replace(/\D/g, "").slice(0, 6));
+                    if (error) setError("");
+                  }}
+                  placeholder="000000"
+                  keyboardType="number-pad"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  error={error || undefined}
+                  returnKeyType="done"
+                  onSubmitEditing={() => {
+                    void verifyOtp();
+                  }}
+                />
+                <PrimaryButton
+                  label={busy ? "A confirmar..." : "Confirmar código"}
+                  onPress={() => {
+                    void verifyOtp();
+                  }}
+                  disabled={busy || code.length !== 6}
+                />
+                <View style={styles.otpActions}>
+                  <PrimaryButton
+                    label={remainingSeconds > 0 ? `Reenviar em ${remainingSeconds}s` : "Reenviar código"}
+                    variant="outline"
+                    small
+                    onPress={() => {
+                      void requestOtp(true);
+                    }}
+                    disabled={busy || remainingSeconds > 0}
+                    style={styles.otpActionButton}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Usar outro email"
+                    onPress={changeNumber}
+                    disabled={busy}
+                    style={({ pressed }) => [styles.linkButton, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.linkText}>Usar outro email</Text>
+                  </Pressable>
+                </View>
+              </>
+            )}
+          </View>
+
+          {!desktop ? privacyCard : null}
+          {androidBrowser ? (
+            <View style={styles.installCard}>
+              <Text style={styles.installTitle}>Instala a app A Boleia</Text>
+              <Text style={styles.installText}>Descarrega a aplicação Android para abrir a Boleia como uma app.</Text>
+              <Pressable
+                accessibilityRole="link"
+                onPress={() => {
+                  if (typeof window !== "undefined") window.location.assign("/download/android");
+                }}
+                style={({ pressed }) => [styles.installButton, pressed && styles.pressed]}
+              >
+                <Text style={styles.installButtonText}>Descarregar app Android</Text>
+              </Pressable>
+            </View>
+          ) : null}
         </View>
       </ScrollView>
     </KeyboardAvoidingView>
@@ -238,6 +267,18 @@ const styles = StyleSheet.create({
     alignSelf: "center",
     flexGrow: 1,
   },
+  desktopPage: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    maxWidth: 1120,
+    paddingHorizontal: 48,
+    paddingVertical: 48,
+    gap: 32,
+  },
+  heroColumn: { width: "100%" },
+  formColumn: { width: "100%" },
+  desktopColumn: { flex: 1, maxWidth: 500 },
   hero: {
     backgroundColor: theme.colors.primaryDark,
     borderRadius: theme.radius.card,
@@ -245,6 +286,7 @@ const styles = StyleSheet.create({
     marginBottom: theme.spacing.lg,
     overflow: "hidden",
   },
+  desktopHero: { minHeight: 340, justifyContent: "center", padding: 40, marginBottom: 16 },
   heroGlow: {
     position: "absolute",
     width: 190,
@@ -268,6 +310,7 @@ const styles = StyleSheet.create({
   brandName: { color: theme.colors.onPrimary, fontSize: 17, fontWeight: "800" },
   heroEyebrow: { ...theme.typography.caption, color: theme.colors.accent, marginBottom: theme.spacing.sm },
   heroTitle: { ...theme.typography.display, color: theme.colors.onPrimary },
+  desktopHeroTitle: { fontSize: 38, lineHeight: 46 },
   heroSubtitle: { ...theme.typography.body, color: theme.colors.primarySoft, marginTop: theme.spacing.sm, maxWidth: 320 },
   card: {
     backgroundColor: theme.colors.card,
@@ -276,6 +319,7 @@ const styles = StyleSheet.create({
     marginBottom: theme.spacing.lg,
     ...theme.shadows.card,
   },
+  desktopCard: { marginBottom: 16 },
   notice: {
     ...theme.typography.smallStrong,
     color: theme.colors.primaryDark,
@@ -313,4 +357,21 @@ const styles = StyleSheet.create({
   },
   privacyTitle: { ...theme.typography.smallStrong, color: theme.colors.primaryDark, marginBottom: theme.spacing.xs },
   privacyText: { ...theme.typography.small, fontSize: 12 },
+  installCard: {
+    backgroundColor: theme.colors.primaryDark,
+    borderRadius: theme.radius.card,
+    padding: theme.spacing.lg,
+    marginBottom: theme.spacing.lg,
+  },
+  installTitle: { ...theme.typography.smallStrong, color: theme.colors.onPrimary, marginBottom: theme.spacing.xs },
+  installText: { ...theme.typography.small, color: theme.colors.primarySoft, marginBottom: theme.spacing.md },
+  installButton: {
+    minHeight: 44,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: theme.radius.md,
+    backgroundColor: theme.colors.primary,
+    paddingHorizontal: theme.spacing.lg,
+  },
+  installButtonText: { ...theme.typography.smallStrong, color: theme.colors.onPrimary },
 });

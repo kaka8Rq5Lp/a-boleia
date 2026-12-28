@@ -27,7 +27,7 @@ const sizes = {
   buttonHeight: 54,
   inputHeight: 54,
   tabBarHeight: 72,
-  screenMaxWidth: 760,
+  screenMaxWidth: 1160,
   avatarSm: 36,
   avatarMd: 48,
   avatarLg: 72,
