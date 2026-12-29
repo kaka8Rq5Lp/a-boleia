@@ -1,6 +1,7 @@
 import {
   bookingFromRow,
   expireStaleRides,
+  getRideDeviceLocations,
   getRideDomain,
   getVehicleRow,
   messageFromRow,
@@ -56,6 +57,26 @@ export function buildState(db, userRow, baseUrl) {
     )
     .all(meRow.user_id, meRow.user_id);
   const bookings = bookingRows.map(bookingFromRow);
+
+  // Live GPS fixes shared by the driver and confirmed passengers (active rides only).
+  const passengerRideIds = new Set(
+    bookingRows
+      .filter((row) => row.passenger_id === meRow.user_id && (row.status === "confirmed" || row.status === "completed"))
+      .map((row) => row.ride_id),
+  );
+  const device_locations = [];
+  const seenLocationIds = new Set();
+  for (const ride of rides) {
+    if (ride.status !== "active" && ride.status !== "full") continue;
+    if (ride.driver_id !== meRow.user_id && !passengerRideIds.has(ride.ride_id)) continue;
+    const rideRow = db.prepare("SELECT * FROM rides WHERE ride_id = ?").get(ride.ride_id);
+    if (!rideRow) continue;
+    for (const location of getRideDeviceLocations(db, rideRow, meRow.user_id)) {
+      if (seenLocationIds.has(location.location_id)) continue;
+      seenLocationIds.add(location.location_id);
+      device_locations.push(location);
+    }
+  }
 
   const paymentRows = db
     .prepare(
@@ -151,5 +172,6 @@ export function buildState(db, userRow, baseUrl) {
     ratings,
     popular_routes,
     pending_verifications,
+    device_locations,
   };
 }

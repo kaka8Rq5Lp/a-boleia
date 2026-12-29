@@ -34,6 +34,7 @@ import {
   type Booking,
   type ChatMessage,
   type ChatThread,
+  type DeviceLocation,
   type MeResponse,
   type Payment,
   type PaymentMethod,
@@ -70,6 +71,7 @@ import { RideDetailScreen } from "./src/screens/RideDetailScreen";
 import { SearchResultsScreen } from "./src/screens/SearchResultsScreen";
 import { VerificationScreen, type VerificationPayload } from "./src/screens/VerificationScreen";
 import { theme } from "./src/theme";
+import { useLocationSharing } from "./src/useLocationSharing";
 
 type Phase = "booting" | "signed_out" | "onboarding" | "ready" | "unreachable";
 
@@ -107,6 +109,7 @@ const EMPTY_RATINGS: Rating[] = [];
 const EMPTY_PROFILES: Record<string, PublicProfile> = {};
 const EMPTY_POPULAR: PopularRoute[] = [];
 const EMPTY_PENDING: PendingVerification[] = [];
+const EMPTY_DEVICE_LOCATIONS: DeviceLocation[] = [];
 const ANDROID_INSTALL_PROMPT_DISMISSED_UNTIL_KEY = "a_boleia_android_install_prompt_dismissed_until";
 const ANDROID_INSTALL_PROMPT_SESSION_KEY = "a_boleia_android_install_prompt_shown";
 const ANDROID_INSTALL_PROMPT_DISMISS_MS = 24 * 60 * 60 * 1000;
@@ -394,6 +397,17 @@ export default function App() {
   const popularRoutes = snapshot?.popular_routes ?? EMPTY_POPULAR;
   const pendingVerifications = snapshot?.pending_verifications ?? EMPTY_PENDING;
   const vehicle = snapshot?.vehicle ?? null;
+  const deviceLocations = snapshot?.device_locations ?? EMPTY_DEVICE_LOCATIONS;
+
+  const locationSharing = useLocationSharing({
+    rides,
+    appActive,
+    onUploaded: () => refreshState(false),
+  });
+
+  useEffect(() => {
+    if (phase !== "ready") locationSharing.stopSharing();
+  }, [phase, locationSharing.stopSharing]);
 
   const routesById = useMemo(() => new Map(routes.map((route) => [route.route_id, route])), [routes]);
 
@@ -948,6 +962,19 @@ export default function App() {
               route={route}
               alreadyBooked={alreadyBooked}
               isOwnRide={ride.driver_id === currentUserId}
+              currentUserId={currentUserId}
+              bookings={bookings}
+              deviceLocations={deviceLocations.filter((location) => location.ride_id === ride.ride_id)}
+              sharingLocation={locationSharing.sharingRideId === ride.ride_id}
+              startingLocationShare={locationSharing.startingRideId === ride.ride_id}
+              locationShareError={locationSharing.errorRideId === ride.ride_id ? locationSharing.error : ""}
+              sharingLastSentAt={
+                locationSharing.sharingRideId === ride.ride_id ? locationSharing.lastSentAt : null
+              }
+              onStartLocationShare={() => {
+                void locationSharing.startSharing(ride.ride_id);
+              }}
+              onStopLocationShare={locationSharing.stopSharing}
               onBack={popOverlay}
               onReserve={(method) => handleReserve(ride.ride_id, method)}
               onSpeakToDriver={() => handleSpeakToDriver(ride.ride_id)}

@@ -32,6 +32,7 @@ import {
   bookingFromRow,
   effectiveVerificationStatus,
   expireStaleRides,
+  getRideDeviceLocations,
   getRideDomain,
   getVehicleRow,
   id,
@@ -732,6 +733,132 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
       return { ok: true };
     },
     { auth: true },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Live device location (driver <-> confirmed passengers of a ride)
+  // ---------------------------------------------------------------------------
+  function loadLocationContext(rideId, userId) {
+    const ride = db.prepare("SELECT * FROM rides WHERE ride_id = ?").get(rideId);
+    if (!ride) throw notFound("Boleia não encontrada.", "ride_not_found");
+    const isDriver = ride.driver_id === userId;
+    const booking = isDriver
+      ? null
+      : db
+          .prepare("SELECT 1 FROM bookings WHERE ride_id = ? AND passenger_id = ? AND status IN ('confirmed', 'completed')")
+          .get(rideId, userId);
+    if (!isDriver && !booking) {
+      throw forbidden(
+        "Só o motorista e passageiros confirmados podem partilhar localização nesta boleia.",
+        "location_forbidden",
+      );
+    }
+    return { ride, isDriver };
+  }
+
+  function optionalGpsMetric(value, label, { min = -Infinity, max = Infinity } = {}) {
+    if (value === undefined || value === null || value === "") return null;
+    const metric = Number(value);
+    if (!Number.isFinite(metric) || metric < min || metric > max) {
+      throw unprocessable(`Métrica GPS inválida: ${label}.`, "invalid_location");
+    }
+    return metric;
+  }
+
+  route(
+    "POST",
+    "/api/rides/:rideId/locations",
+    ({ params, body, userRow }) => {
+      const { ride, isDriver } = loadLocationContext(params.rideId, userRow.user_id);
+      if (ride.status !== "active" && ride.status !== "full") {
+        throw conflict("A localização só pode ser partilhada enquanto a boleia estiver ativa.", "ride_not_active");
+      }
+      const lat = Number(body.lat);
+      const lng = Number(body.lng);
+      if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lng) || lng < -180 || lng > 180) {
+        throw unprocessable("Coordenadas GPS inválidas.", "invalid_location");
+      }
+      const accuracy_m = optionalGpsMetric(body.accuracy_m, "accuracy_m", { min: 0, max: 100000 });
+      const altitude_m = optionalGpsMetric(body.altitude_m, "altitude_m", { min: -1000, max: 100000 });
+      const heading_deg = optionalGpsMetric(body.heading_deg, "heading_deg", { min: 0, max: 360 });
+      const speed_mps = optionalGpsMetric(body.speed_mps, "speed_mps", { min: 0, max: 400 });
+
+      const now = Date.now();
+      let recordedMs = now;
+      if (body.recorded_at !== undefined && body.recorded_at !== null && body.recorded_at !== "") {
+        const raw = String(body.recorded_at);
+        const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+        recordedMs = iso.test(raw) ? Date.parse(raw) : NaN;
+        if (!Number.isFinite(recordedMs)) {
+          throw unprocessable("Data da localização inválida.", "invalid_location");
+        }
+      }
+      // A device clock far ahead of the server is ignored in favour of server time.
+      if (recordedMs > now + 5 * 60 * 1000) recordedMs = now;
+
+      const stamp = angolaIso(new Date(now));
+      const location = {
+        location_id: id(ID_PREFIXES.location),
+        ride_id: ride.ride_id,
+        user_id: userRow.user_id,
+        role: isDriver ? "driver" : "passenger",
+        lat,
+        lng,
+        accuracy_m,
+        altitude_m,
+        heading_deg,
+        speed_mps,
+        recorded_at: angolaIso(new Date(recordedMs)),
+        created_at: stamp,
+      };
+      const issues = validateModel("device_location", location);
+      if (issues.length > 0) {
+        throw unprocessable(
+          `Não foi possível validar a localização: ${issues.map((i) => `${i.path} ${i.message}`).join("; ")}`,
+          "invalid_location",
+        );
+      }
+      db.prepare(
+        `INSERT INTO device_locations (location_id, ride_id, user_id, role, lat, lng, accuracy_m, altitude_m,
+           heading_deg, speed_mps, recorded_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        location.location_id,
+        location.ride_id,
+        location.user_id,
+        location.role,
+        location.lat,
+        location.lng,
+        location.accuracy_m,
+        location.altitude_m,
+        location.heading_deg,
+        location.speed_mps,
+        location.recorded_at,
+        location.created_at,
+      );
+      // Keep a bounded GPS trail per participant (latest 120 fixes) as base metrics/history.
+      db.prepare(
+        `DELETE FROM device_locations
+         WHERE ride_id = ? AND user_id = ? AND location_id NOT IN (
+           SELECT location_id FROM device_locations
+           WHERE ride_id = ? AND user_id = ?
+           ORDER BY recorded_at DESC, created_at DESC
+           LIMIT 120
+         )`,
+      ).run(ride.ride_id, userRow.user_id, ride.ride_id, userRow.user_id);
+      return { location };
+    },
+    { auth: true, complete: true, status: 201 },
+  );
+
+  route(
+    "GET",
+    "/api/rides/:rideId/locations",
+    ({ params, userRow }) => {
+      const { ride } = loadLocationContext(params.rideId, userRow.user_id);
+      return { locations: getRideDeviceLocations(db, ride, userRow.user_id) };
+    },
+    { auth: true, complete: true },
   );
 
   route(

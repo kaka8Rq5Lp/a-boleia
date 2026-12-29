@@ -191,6 +191,58 @@ export function ratingFromRow(row) {
   };
 }
 
+export function locationFromRow(row) {
+  return {
+    location_id: row.location_id,
+    ride_id: row.ride_id,
+    user_id: row.user_id,
+    role: row.role,
+    lat: row.lat,
+    lng: row.lng,
+    accuracy_m: row.accuracy_m ?? null,
+    altitude_m: row.altitude_m ?? null,
+    heading_deg: row.heading_deg ?? null,
+    speed_mps: row.speed_mps ?? null,
+    recorded_at: row.recorded_at,
+    created_at: row.created_at,
+  };
+}
+
+/**
+ * Latest shared device location per participant of a ride, filtered by privacy:
+ * the driver sees every confirmed passenger's fix; a passenger sees only the
+ * driver's fix (and their own). Rows from cancelled bookings are excluded.
+ */
+export function getRideDeviceLocations(db, ride, viewerId) {
+  const isDriver = ride.driver_id === viewerId;
+  const passengerRows = db
+    .prepare("SELECT passenger_id FROM bookings WHERE ride_id = ? AND status IN ('confirmed', 'completed')")
+    .all(ride.ride_id);
+  const visibleUsers = new Set();
+  if (isDriver) {
+    visibleUsers.add(ride.driver_id);
+    for (const row of passengerRows) visibleUsers.add(row.passenger_id);
+  } else {
+    visibleUsers.add(viewerId);
+    visibleUsers.add(ride.driver_id);
+  }
+  const rows = db
+    .prepare(
+      `SELECT * FROM (
+         SELECT dl.*, ROW_NUMBER() OVER (
+           PARTITION BY dl.user_id ORDER BY dl.recorded_at DESC, dl.created_at DESC
+         ) AS rn
+         FROM device_locations dl
+         WHERE dl.ride_id = ?
+       ) WHERE rn = 1`,
+    )
+    .all(ride.ride_id);
+  return rows
+    .filter((row) => visibleUsers.has(row.user_id))
+    .sort((a, b) => (a.role === b.role ? a.user_id.localeCompare(b.user_id) : a.role === "driver" ? -1 : 1))
+    .map(locationFromRow);
+}
+
 export function verificationFromRow(row, baseUrl) {
   return {
     verification_id: row.verification_id,

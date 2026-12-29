@@ -1,13 +1,14 @@
 import React, { useState } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { AvatarVerified } from "../components/AvatarVerified";
+import { LiveLocationCard } from "../components/LiveLocationCard";
 import { OptionSelector } from "../components/OptionSelector";
 import { PassengerRow } from "../components/PassengerRow";
 import { PriceTag } from "../components/PriceTag";
 import { PrimaryButton } from "../components/PrimaryButton";
 import { RouteTimeline } from "../components/RouteTimeline";
 import { ScreenHeader } from "../components/ScreenHeader";
-import type { PaymentMethod, Ride, RideStatus, Route } from "../domain/carpooling";
+import type { Booking, DeviceLocation, PaymentMethod, Ride, RideStatus, Route } from "../domain/carpooling";
 import { formatDepartureDate, formatDepartureTime } from "../format";
 import { theme } from "../theme";
 
@@ -16,6 +17,15 @@ export interface RideDetailScreenProps {
   route: Route;
   alreadyBooked: boolean;
   isOwnRide?: boolean;
+  currentUserId: string;
+  bookings: Booking[];
+  deviceLocations: DeviceLocation[];
+  sharingLocation: boolean;
+  startingLocationShare: boolean;
+  locationShareError: string;
+  sharingLastSentAt: string | null;
+  onStartLocationShare: () => void;
+  onStopLocationShare: () => void;
   onBack: () => void;
   onReserve: (method: PaymentMethod) => Promise<string | null>;
   onSpeakToDriver: () => void;
@@ -54,6 +64,15 @@ export function RideDetailScreen({
   route,
   alreadyBooked,
   isOwnRide = false,
+  currentUserId,
+  bookings,
+  deviceLocations,
+  sharingLocation,
+  startingLocationShare,
+  locationShareError,
+  sharingLastSentAt,
+  onStartLocationShare,
+  onStopLocationShare,
   onBack,
   onReserve,
   onSpeakToDriver,
@@ -66,6 +85,14 @@ export function RideDetailScreen({
   const terminal = ride.status !== "active" && ride.status !== "full";
   const departed = Date.parse(ride.departure_at) <= Date.now();
   const canReserve = !isOwnRide && !alreadyBooked && !terminal && !departed && !isFull;
+  const isRideParticipant =
+    isOwnRide ||
+    bookings.some(
+      (booking) =>
+        booking.ride_id === ride.ride_id &&
+        booking.passenger_id === currentUserId &&
+        (booking.status === "confirmed" || booking.status === "completed"),
+    );
   const reserveLabel = terminal
     ? "Boleia encerrada"
     : isOwnRide
@@ -165,6 +192,19 @@ export function RideDetailScreen({
             Vês apenas a foto verificada, avaliação, viagens feitas e zona de subida. Nomes e contactos nunca são mostrados.
           </Text>
         </View>
+
+        <LiveLocationCard
+          ride={ride}
+          currentUserId={currentUserId}
+          isParticipant={isRideParticipant}
+          locations={deviceLocations}
+          sharing={sharingLocation}
+          starting={startingLocationShare}
+          lastSentAt={sharingLastSentAt}
+          error={locationShareError}
+          onStartSharing={onStartLocationShare}
+          onStopSharing={onStopLocationShare}
+        />
 
         {canReserve ? (
           <View style={styles.card}>

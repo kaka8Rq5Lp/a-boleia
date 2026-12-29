@@ -210,6 +210,22 @@ CREATE TABLE IF NOT EXISTS ratings (
   UNIQUE (ride_id, rater_id, ratee_id)
 );
 CREATE INDEX IF NOT EXISTS idx_ratings_ratee ON ratings (ratee_id);
+
+CREATE TABLE IF NOT EXISTS device_locations (
+  location_id TEXT PRIMARY KEY,
+  ride_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  lat REAL NOT NULL,
+  lng REAL NOT NULL,
+  accuracy_m REAL,
+  altitude_m REAL,
+  heading_deg REAL,
+  speed_mps REAL,
+  recorded_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_device_locations_ride_user ON device_locations (ride_id, user_id, recorded_at);
 `;
 
 /** Opens (and initialises) the SQLite database used by the API. */

@@ -565,6 +565,99 @@ test("A Boleia API — fluxo real completo", async (t) => {
     assert.ok(passengerState.data.payments[0].paid_at);
   });
 
+  await t.test("localização GPS por dispositivo e privacidade da boleia", async () => {
+    const firstFix = {
+      lat: -8.9031,
+      lng: 13.3742,
+      accuracy_m: 12.5,
+      altitude_m: 74.2,
+      heading_deg: 120,
+      speed_mps: 2.4,
+      recorded_at: new Date().toISOString(),
+    };
+    const posted = await call("POST", `/api/rides/${rideId}/locations`, {
+      token: passenger.token,
+      body: firstFix,
+    });
+    assert.equal(posted.status, 201, JSON.stringify(posted.data));
+    assert.equal(posted.data.location.role, "passenger");
+    assert.equal(posted.data.location.user_id, passenger.userId);
+    assert.equal(posted.data.location.ride_id, rideId);
+    assert.equal(posted.data.location.accuracy_m, 12.5);
+    assert.equal(posted.data.location.heading_deg, 120);
+    assert.equal(posted.data.location.speed_mps, 2.4);
+
+    // Driver shares their own device location too.
+    const driverFix = await call("POST", `/api/rides/${rideId}/locations`, {
+      token: driver.token,
+      body: { lat: -8.9015, lng: 13.372, accuracy_m: 8, heading_deg: 45, speed_mps: 7.5 },
+    });
+    assert.equal(driverFix.status, 201, JSON.stringify(driverFix.data));
+    assert.equal(driverFix.data.location.role, "driver");
+
+    // Newer passenger fix replaces the previous one in the "latest" queries.
+    const newerFix = await call("POST", `/api/rides/${rideId}/locations`, {
+      token: passenger.token,
+      body: { lat: -8.904, lng: 13.375, accuracy_m: 6, recorded_at: new Date(Date.now() + 1000).toISOString() },
+    });
+    assert.equal(newerFix.status, 201, JSON.stringify(newerFix.data));
+
+    const driverLocations = await call("GET", `/api/rides/${rideId}/locations`, { token: driver.token });
+    assert.equal(driverLocations.status, 200, JSON.stringify(driverLocations.data));
+    assert.equal(driverLocations.data.locations.length, 2);
+    const driverSeesPassenger = driverLocations.data.locations.find((loc) => loc.user_id === passenger.userId);
+    assert.equal(driverSeesPassenger.lat, -8.904);
+    assert.equal(driverSeesPassenger.accuracy_m, 6);
+
+    const passengerLocations = await call("GET", `/api/rides/${rideId}/locations`, { token: passenger.token });
+    assert.equal(passengerLocations.status, 200);
+    assert.deepEqual(
+      passengerLocations.data.locations.map((loc) => loc.user_id).sort(),
+      [driver.userId, passenger.userId].sort(),
+    );
+
+    // Snapshot exposes live locations only to ride participants (never to outsiders).
+    const driverState = await call("GET", "/api/state", { token: driver.token });
+    const driverSnapshotLocations = driverState.data.device_locations.filter((loc) => loc.ride_id === rideId);
+    assert.equal(driverSnapshotLocations.length, 2);
+    assert.equal(
+      driverSnapshotLocations.find((loc) => loc.user_id === passenger.userId).lat,
+      -8.904,
+    );
+    const adminState = await call("GET", "/api/state", { token: admin.token });
+    assert.equal(adminState.data.device_locations.some((loc) => loc.ride_id === rideId), false);
+
+    // Non-participants cannot post or read a ride's location.
+    const outsiderPost = await call("POST", `/api/rides/${rideId}/locations`, {
+      token: admin.token,
+      body: { lat: -8.9, lng: 13.3 },
+    });
+    assert.equal(outsiderPost.status, 403);
+    assert.equal(outsiderPost.data.code, "location_forbidden");
+    const outsiderGet = await call("GET", `/api/rides/${rideId}/locations`, { token: admin.token });
+    assert.equal(outsiderGet.status, 403);
+
+    // Invalid GPS metrics are rejected.
+    const invalidCoords = await call("POST", `/api/rides/${rideId}/locations`, {
+      token: passenger.token,
+      body: { lat: 123, lng: 13.3 },
+    });
+    assert.equal(invalidCoords.status, 422);
+    assert.equal(invalidCoords.data.code, "invalid_location");
+    const invalidMetric = await call("POST", `/api/rides/${rideId}/locations`, {
+      token: passenger.token,
+      body: { lat: -8.9, lng: 13.3, speed_mps: -5 },
+    });
+    assert.equal(invalidMetric.status, 422);
+    assert.equal(invalidMetric.data.code, "invalid_location");
+
+    const missingRide = await call("POST", "/api/rides/ride_inexistente/locations", {
+      token: passenger.token,
+      body: { lat: -8.9, lng: 13.3 },
+    });
+    assert.equal(missingRide.status, 404);
+  });
+
   await t.test("conclusão da viagem, avaliações e fecho do chat 2h depois", async () => {
     const early = await call("POST", `/api/rides/${rideId}/complete`, { token: driver.token });
     assert.equal(early.status, 409);
@@ -582,10 +675,19 @@ test("A Boleia API — fluxo real completo", async (t) => {
     const complete = await call("POST", `/api/rides/${rideId}/complete`, { token: driver.token });
     assert.equal(complete.status, 200);
 
+    // Location sharing closes when the ride is completed.
+    const lateLocation = await call("POST", `/api/rides/${rideId}/locations`, {
+      token: passenger.token,
+      body: { lat: -8.905, lng: 13.376 },
+    });
+    assert.equal(lateLocation.status, 409);
+    assert.equal(lateLocation.data.code, "ride_not_active");
+
     const passengerState = await call("GET", "/api/state", { token: passenger.token });
     const ride = passengerState.data.rides.find((item) => item.ride_id === rideId);
     assert.equal(ride.status, "completed");
     assert.ok(ride.completed_at);
+    assert.equal(passengerState.data.device_locations.some((loc) => loc.ride_id === rideId), false);
     assert.equal(passengerState.data.bookings[0].status, "completed");
     assert.equal(passengerState.data.me.trips_completed, 1);
 

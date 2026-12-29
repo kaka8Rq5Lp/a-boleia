@@ -13,6 +13,7 @@ export const ID_PREFIXES = {
   payment: "pay",
   thread: "thread",
   message: "msg",
+  location: "loc",
 } as const;
 
 export type Gender = "male" | "female";
@@ -77,6 +78,24 @@ export interface Vehicle {
 
 export interface Location { name: string; lat: number; lng: number }
 export interface RouteStop extends Location { order: number }
+
+export type LocationRole = "driver" | "passenger";
+
+/** Device GPS fix shared by a ride participant (driver or confirmed passenger). */
+export interface DeviceLocation {
+  location_id: string;
+  ride_id: string;
+  user_id: string;
+  role: LocationRole;
+  lat: number;
+  lng: number;
+  accuracy_m: number | null;
+  altitude_m: number | null;
+  heading_deg: number | null;
+  speed_mps: number | null;
+  recorded_at: string;
+  created_at: string;
+}
 
 export interface Route {
   route_id: string;
@@ -225,6 +244,7 @@ export interface AppState {
   ratings: Rating[];
   popular_routes: PopularRoute[];
   pending_verifications: PendingVerification[];
+  device_locations: DeviceLocation[];
 }
 
 export interface AuthSessionResponse {
@@ -250,7 +270,7 @@ export interface Pricing {
   rounding_step_kz: number;
 }
 
-export type ModelName = "user" | "vehicle" | "route" | "ride" | "booking" | "payment" | "thread" | "message" | "pricing";
+export type ModelName = "user" | "vehicle" | "route" | "ride" | "booking" | "payment" | "thread" | "message" | "pricing" | "device_location";
 export type ValidationIssue = { path: string; message: string };
 const enumValues = {
   gender: ["male", "female"], role: ["passenger", "driver", "both"],
@@ -262,6 +282,7 @@ const enumValues = {
   bookingStatus: ["pending", "confirmed", "cancelled", "completed", "no_show"],
   paymentMethod: ["cash", "transfer"], paymentStatus: ["pending", "paid", "refunded", "failed"],
   threadStatus: ["active", "closed"], senderRole: ["driver", "passenger"], messageType: ["text", "location", "system"],
+  locationRole: ["driver", "passenger"],
 } as const;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -372,6 +393,15 @@ export function validateModel(model: ModelName, value: unknown): ValidationIssue
       req("total_price_kz", v => isInt(v) && v >= MIN_RIDE_PRICE_KZ && v % PRICE_ROUNDING_STEP_KZ === 0, `must be a multiple of ${PRICE_ROUNDING_STEP_KZ} Kz and at least ${MIN_RIDE_PRICE_KZ} Kz`);
       req("min_price_kz", v => v === MIN_RIDE_PRICE_KZ, `must be ${MIN_RIDE_PRICE_KZ}`);
       req("rounding_step_kz", v => v === PRICE_ROUNDING_STEP_KZ, `must be ${PRICE_ROUNDING_STEP_KZ}`);
+      break;
+    case "device_location":
+      id("location_id", "loc"); id("ride_id", "ride"); id("user_id", "usr"); en("role", enumValues.locationRole);
+      req("lat", v => isNum(v) && v >= -90 && v <= 90); req("lng", v => isNum(v) && v >= -180 && v <= 180);
+      req("accuracy_m", v => v === null || (isNum(v) && v >= 0));
+      req("altitude_m", v => v === null || isNum(v));
+      req("heading_deg", v => v === null || (isNum(v) && v >= 0 && v <= 360));
+      req("speed_mps", v => v === null || (isNum(v) && v >= 0));
+      iso("recorded_at"); iso("created_at");
       break;
   }
   return errors;
