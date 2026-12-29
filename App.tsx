@@ -72,6 +72,7 @@ import { SearchResultsScreen } from "./src/screens/SearchResultsScreen";
 import { VerificationScreen, type VerificationPayload } from "./src/screens/VerificationScreen";
 import { theme } from "./src/theme";
 import { useLocationSharing } from "./src/useLocationSharing";
+import { useRideLocations } from "./src/useRideLocations";
 
 type Phase = "booting" | "signed_out" | "onboarding" | "ready" | "unreachable";
 
@@ -408,6 +409,28 @@ export default function App() {
   useEffect(() => {
     if (phase !== "ready") locationSharing.stopSharing();
   }, [phase, locationSharing.stopSharing]);
+
+  // Real-time GPS stream (SSE) for the ride detail currently open on screen.
+  const activeOverlay = stack.length > 0 ? stack[stack.length - 1] : null;
+  const activeRideId = activeOverlay && activeOverlay.kind === "ride_detail" ? activeOverlay.rideId : null;
+  const activeRide = activeRideId ? rides.find((item) => item.ride_id === activeRideId) : undefined;
+  const activeRideLocations = useMemo(
+    () =>
+      activeRideId
+        ? deviceLocations.filter((location) => location.ride_id === activeRideId)
+        : EMPTY_DEVICE_LOCATIONS,
+    [deviceLocations, activeRideId],
+  );
+  const activeRideStream = useRideLocations(
+    activeRideId,
+    activeRideLocations,
+    Boolean(
+      appActive &&
+        phase === "ready" &&
+        activeRide &&
+        (activeRide.status === "active" || activeRide.status === "full"),
+    ),
+  );
 
   const routesById = useMemo(() => new Map(routes.map((route) => [route.route_id, route])), [routes]);
 
@@ -964,7 +987,8 @@ export default function App() {
               isOwnRide={ride.driver_id === currentUserId}
               currentUserId={currentUserId}
               bookings={bookings}
-              deviceLocations={deviceLocations.filter((location) => location.ride_id === ride.ride_id)}
+              deviceLocations={activeRideStream.locations}
+              locationStreamConnected={activeRideStream.connected}
               sharingLocation={locationSharing.sharingRideId === ride.ride_id}
               startingLocationShare={locationSharing.startingRideId === ride.ride_id}
               locationShareError={locationSharing.errorRideId === ride.ride_id ? locationSharing.error : ""}

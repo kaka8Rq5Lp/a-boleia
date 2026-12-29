@@ -91,6 +91,8 @@ function compilePattern(pattern) {
 export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { console.log(`[EMAIL] gateway não configurado — código OTP para ${to}: ${code}`); } }, uploads, authSecret, corsOrigin = "*", publicBaseUrl = "", logger = console }) {
   const auth = createAuth({ db, sms, email, secret: authSecret });
   const routes = [];
+  // rideId -> Set<{ userId, res }> for live Server-Sent Events location streams.
+  const locationStreams = new Map();
 
   function route(method, pattern, handler, opts = {}) {
     const { regex, keys } = compilePattern(pattern);
@@ -765,6 +767,31 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
     return metric;
   }
 
+  /** Pushes a personalised (privacy-filtered) snapshot to every live stream watcher of a ride. */
+  function broadcastRideLocations(rideId) {
+    const subscribers = locationStreams.get(rideId);
+    if (!subscribers || subscribers.size === 0) return;
+    const rideRow = db.prepare("SELECT * FROM rides WHERE ride_id = ?").get(rideId);
+    if (!rideRow) return;
+    for (const subscriber of [...subscribers]) {
+      const { res, userId } = subscriber;
+      if (res.writableEnded || res.destroyed) {
+        subscribers.delete(subscriber);
+        continue;
+      }
+      try {
+        const payload = {
+          locations: getRideDeviceLocations(db, rideRow, userId),
+          server_time: nowIso(),
+        };
+        res.write(`event: locations\ndata: ${JSON.stringify(payload)}\n\n`);
+      } catch (error) {
+        logger.error("[api] falha ao enviar localização em direto:", error);
+      }
+    }
+    if (subscribers.size === 0) locationStreams.delete(rideId);
+  }
+
   route(
     "POST",
     "/api/rides/:rideId/locations",
@@ -846,6 +873,7 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
            LIMIT 120
          )`,
       ).run(ride.ride_id, userRow.user_id, ride.ride_id, userRow.user_id);
+      broadcastRideLocations(ride.ride_id);
       return { location };
     },
     { auth: true, complete: true, status: 201 },
@@ -857,6 +885,66 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
     ({ params, userRow }) => {
       const { ride } = loadLocationContext(params.rideId, userRow.user_id);
       return { locations: getRideDeviceLocations(db, ride, userRow.user_id) };
+    },
+    { auth: true, complete: true },
+  );
+
+  // Server-Sent Events: real-time location updates for the ride participants.
+  // Each subscriber only receives the fixes they are allowed to see.
+  route(
+    "GET",
+    "/api/rides/:rideId/locations/stream",
+    ({ req, res, params, userRow }) => {
+      const { ride } = loadLocationContext(params.rideId, userRow.user_id);
+      if (ride.status !== "active" && ride.status !== "full") {
+        throw conflict("A localização em direto só está disponível enquanto a boleia estiver ativa.", "ride_not_active");
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-store, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      if (typeof res.flushHeaders === "function") res.flushHeaders();
+
+      const subscriber = { userId: userRow.user_id, res };
+      let subscribers = locationStreams.get(ride.ride_id);
+      if (!subscribers) {
+        subscribers = new Set();
+        locationStreams.set(ride.ride_id, subscribers);
+      }
+      subscribers.add(subscriber);
+
+      const initial = {
+        locations: getRideDeviceLocations(db, ride, userRow.user_id),
+        server_time: nowIso(),
+      };
+      res.write(`retry: 3000\nevent: locations\ndata: ${JSON.stringify(initial)}\n\n`);
+
+      const heartbeat = setInterval(() => {
+        if (res.writableEnded || res.destroyed) return;
+        res.write(": ping\n\n");
+      }, 20_000);
+      heartbeat.unref?.();
+
+      return new Promise((resolve) => {
+        let cleaned = false;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          clearInterval(heartbeat);
+          const current = locationStreams.get(ride.ride_id);
+          if (current) {
+            current.delete(subscriber);
+            if (current.size === 0) locationStreams.delete(ride.ride_id);
+          }
+          resolve();
+        };
+        req.once("close", cleanup);
+        req.once("aborted", cleanup);
+        res.once("close", cleanup);
+        res.once("finish", cleanup);
+      });
     },
     { auth: true, complete: true },
   );
@@ -1345,7 +1433,7 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
         uploads,
       });
 
-      if (res.writableEnded) return;
+      if (res.writableEnded || res.destroyed || res.headersSent) return;
       const payload = JSON.stringify(result ?? { ok: true });
       res.writeHead(selected.opts.status ?? 200, {
         "Content-Type": "application/json; charset=utf-8",
@@ -1354,7 +1442,7 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
       });
       res.end(payload);
     } catch (error) {
-      if (res.writableEnded) return;
+      if (res.writableEnded || res.destroyed || res.headersSent) return;
       if (error instanceof AppError) {
         const payload = JSON.stringify({ error: error.message, ...(error.code ? { code: error.code } : {}) });
         res.writeHead(error.status, {

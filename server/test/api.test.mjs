@@ -566,6 +566,85 @@ test("A Boleia API — fluxo real completo", async (t) => {
   });
 
   await t.test("localização GPS por dispositivo e privacidade da boleia", async () => {
+    async function openSse(pathname, token) {
+      const controller = new AbortController();
+      const response = await fetch(ctx.base + pathname, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        let data = null;
+        try {
+          data = await response.json();
+        } catch {
+          data = null;
+        }
+        return { status: response.status, data, close() {} };
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      const events = [];
+      const waiters = [];
+      let buffer = "";
+      const notify = () => {
+        for (let index = waiters.length - 1; index >= 0; index -= 1) {
+          const waiter = waiters[index];
+          const found = events.find(waiter.predicate);
+          if (found) {
+            waiters.splice(index, 1);
+            clearTimeout(waiter.timer);
+            waiter.resolve(found);
+          }
+        }
+      };
+      void (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let boundary;
+            while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+              const raw = buffer.slice(0, boundary);
+              buffer = buffer.slice(boundary + 2);
+              let eventName = "message";
+              const dataLines = [];
+              for (const line of raw.split("\n")) {
+                if (line.startsWith("event:")) eventName = line.slice(6).trim();
+                else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+              }
+              if (dataLines.length > 0) {
+                events.push({ event: eventName, data: JSON.parse(dataLines.join("\n")) });
+              }
+            }
+            notify();
+          }
+        } catch {
+          // Stream aborted by the test.
+        }
+      })();
+      return {
+        status: response.status,
+        events,
+        nextEvent(predicate, timeoutMs = 4000) {
+          const found = events.find(predicate);
+          if (found) return Promise.resolve(found);
+          return new Promise((resolve, reject) => {
+            const waiter = { predicate, resolve, timer: null };
+            waiter.timer = setTimeout(() => {
+              const index = waiters.indexOf(waiter);
+              if (index >= 0) waiters.splice(index, 1);
+              reject(new Error("Tempo esgotado à espera de um evento SSE."));
+            }, timeoutMs);
+            waiters.push(waiter);
+          });
+        },
+        close() {
+          controller.abort();
+        },
+      };
+    }
+
     const firstFix = {
       lat: -8.9031,
       lng: 13.3742,
@@ -615,6 +694,32 @@ test("A Boleia API — fluxo real completo", async (t) => {
       passengerLocations.data.locations.map((loc) => loc.user_id).sort(),
       [driver.userId, passenger.userId].sort(),
     );
+
+    // Real-time SSE stream: initial snapshot, then a pushed update as soon as a fix arrives.
+    const stream = await openSse(`/api/rides/${rideId}/locations/stream`, passenger.token);
+    assert.equal(stream.status, 200);
+    const initialEvent = await stream.nextEvent((event) => event.event === "locations");
+    assert.deepEqual(
+      initialEvent.data.locations.map((loc) => loc.user_id).sort(),
+      [driver.userId, passenger.userId].sort(),
+    );
+    const pushedFix = await call("POST", `/api/rides/${rideId}/locations`, {
+      token: driver.token,
+      body: { lat: -8.9025, lng: 13.3725, accuracy_m: 5 },
+    });
+    assert.equal(pushedFix.status, 201, JSON.stringify(pushedFix.data));
+    const pushedEvent = await stream.nextEvent(
+      (event) =>
+        event.event === "locations" &&
+        event.data.locations.some((loc) => loc.user_id === driver.userId && loc.lat === -8.9025),
+    );
+    assert.ok(pushedEvent);
+    assert.equal(pushedEvent.data.locations.length, 2);
+    stream.close();
+
+    const outsiderStream = await call("GET", `/api/rides/${rideId}/locations/stream`, { token: admin.token });
+    assert.equal(outsiderStream.status, 403);
+    assert.equal(outsiderStream.data.code, "location_forbidden");
 
     // Snapshot exposes live locations only to ride participants (never to outsiders).
     const driverState = await call("GET", "/api/state", { token: driver.token });
@@ -682,6 +787,9 @@ test("A Boleia API — fluxo real completo", async (t) => {
     });
     assert.equal(lateLocation.status, 409);
     assert.equal(lateLocation.data.code, "ride_not_active");
+    const lateStream = await call("GET", `/api/rides/${rideId}/locations/stream`, { token: passenger.token });
+    assert.equal(lateStream.status, 409);
+    assert.equal(lateStream.data.code, "ride_not_active");
 
     const passengerState = await call("GET", "/api/state", { token: passenger.token });
     const ride = passengerState.data.rides.find((item) => item.ride_id === rideId);

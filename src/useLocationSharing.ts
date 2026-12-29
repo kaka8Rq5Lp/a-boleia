@@ -1,5 +1,6 @@
+import { Capacitor } from "@capacitor/core";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, api, errorMessage } from "./api";
+import { ApiError, apiPostNative, errorMessage } from "./api";
 import type { Ride } from "./domain/carpooling";
 import {
   distanceMeters,
@@ -9,8 +10,8 @@ import {
 } from "./location";
 
 /** Minimum delay between two GPS uploads for the same ride, unless the device moved enough. */
-const MIN_SEND_INTERVAL_MS = 4000;
-const MIN_MOVE_METERS = 12;
+const MIN_SEND_INTERVAL_MS = 2500;
+const MIN_MOVE_METERS = 8;
 
 export interface LocationSharingController {
   sharingRideId: string | null;
@@ -100,9 +101,11 @@ export function useLocationSharing({
     }
   }, [rides, sharingRideId, stopSharing]);
 
-  // Watch the device GPS while sharing and the app is in the foreground.
+  // Watch the device GPS while sharing. On native Android the background watcher keeps
+  // running with the screen locked / app in background; on web it only runs in foreground.
+  const shouldWatch = Boolean(sharingRideId) && (appActive || Capacitor.isNativePlatform());
   useEffect(() => {
-    if (!sharingRideId || !appActive) return;
+    if (!sharingRideId || !shouldWatch) return;
     const rideId = sharingRideId;
     let cancelled = false;
     let stopWatch: (() => void) | null = null;
@@ -120,7 +123,7 @@ export function useLocationSharing({
       }
       lastSentRef.current = { at: now, lat: position.lat, lng: position.lng };
       try {
-        await api.post(`/api/rides/${rideId}/locations`, position);
+        await apiPostNative(`/api/rides/${rideId}/locations`, position);
         if (cancelled) return;
         setLastSentAt(position.recorded_at);
         setError("");
@@ -163,7 +166,7 @@ export function useLocationSharing({
       stopWatch?.();
       stopWatch = null;
     };
-  }, [sharingRideId, appActive, stopSharing]);
+  }, [sharingRideId, shouldWatch, stopSharing]);
 
   return {
     sharingRideId,

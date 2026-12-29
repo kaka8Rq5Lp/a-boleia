@@ -20,6 +20,7 @@ export interface RideDetailScreenProps {
   currentUserId: string;
   bookings: Booking[];
   deviceLocations: DeviceLocation[];
+  locationStreamConnected: boolean;
   sharingLocation: boolean;
   startingLocationShare: boolean;
   locationShareError: string;
@@ -67,6 +68,7 @@ export function RideDetailScreen({
   currentUserId,
   bookings,
   deviceLocations,
+  locationStreamConnected,
   sharingLocation,
   startingLocationShare,
   locationShareError,
@@ -195,9 +197,12 @@ export function RideDetailScreen({
 
         <LiveLocationCard
           ride={ride}
+          route={route}
           currentUserId={currentUserId}
           isParticipant={isRideParticipant}
           locations={deviceLocations}
+          bookings={bookings}
+          streamConnected={locationStreamConnected}
           sharing={sharingLocation}
           starting={startingLocationShare}
           lastSentAt={sharingLastSentAt}

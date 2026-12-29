@@ -1,5 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, CapacitorHttp } from "@capacitor/core";
 import { Platform } from "react-native";
 
 const DEFAULT_API_URL = Platform.OS === "android" ? "http://10.0.2.2:4000" : "http://localhost:4000";
@@ -149,6 +149,47 @@ export const api = {
   patch: <T>(path: string, body?: unknown, options?: Omit<RequestOptions, "method" | "body">) =>
     apiRequest<T>(path, { ...options, method: "PATCH", body: body ?? {} }),
 };
+
+/**
+ * POST helper for GPS uploads. On native Android it goes through CapacitorHttp (native HTTP)
+ * so background location sharing keeps sending fixes even when the WebView is throttled.
+ */
+export async function apiPostNative<T>(path: string, body: unknown): Promise<T> {
+  if (!Capacitor.isNativePlatform()) {
+    return apiRequest<T>(path, { method: "POST", body });
+  }
+  const headers: Record<string, string> = { "Content-Type": "application/json", Accept: "application/json" };
+  if (currentToken) headers.Authorization = `Bearer ${currentToken}`;
+  let response;
+  try {
+    response = await CapacitorHttp.post({
+      url: `${API_URL}${path}`,
+      headers,
+      data: body,
+    });
+  } catch {
+    throw new ApiError(0, "Não foi possível contactar o servidor. Verifica a tua ligação à internet.", "network_error");
+  }
+  let data: unknown = response.data;
+  if (typeof data === "string") {
+    try {
+      data = JSON.parse(data);
+    } catch {
+      data = null;
+    }
+  }
+  if (response.status < 200 || response.status >= 300) {
+    const record = (data && typeof data === "object" ? data : {}) as { error?: unknown; code?: unknown };
+    const message =
+      typeof record.error === "string"
+        ? record.error
+        : `O servidor respondeu com um erro (${response.status}).`;
+    const code = typeof record.code === "string" ? record.code : undefined;
+    if (response.status === 401 && currentToken) unauthorizedHandler?.();
+    throw new ApiError(response.status, message, code);
+  }
+  return data as T;
+}
 
 /** Human-friendly error message for any thrown value. */
 export function errorMessage(error: unknown): string {

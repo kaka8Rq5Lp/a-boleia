@@ -1,6 +1,12 @@
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import { Geolocation, type Position } from "@capacitor/geolocation";
+import type {
+  BackgroundGeolocationPlugin,
+  Location as BackgroundLocation,
+} from "@capacitor-community/background-geolocation";
 import { Linking, Platform } from "react-native";
+
+const BackgroundGeolocation = registerPlugin<BackgroundGeolocationPlugin>("BackgroundGeolocation");
 
 /** Normalised GPS fix captured from the device (Capacitor native plugin or browser API). */
 export interface DevicePosition {
@@ -101,9 +107,34 @@ export async function ensureLocationPermission(): Promise<boolean> {
   return true;
 }
 
+function normalizeBackgroundLocation(raw: BackgroundLocation): DevicePosition | null {
+  return normalizePosition({
+    coords: {
+      latitude: raw.latitude,
+      longitude: raw.longitude,
+      accuracy: raw.accuracy,
+      altitude: raw.altitude,
+      heading: raw.bearing,
+      speed: raw.speed,
+    },
+    timestamp: raw.time ?? Date.now(),
+  });
+}
+
+function backgroundErrorMessage(error: unknown): string {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = String((error as { code?: unknown }).code ?? "");
+    if (code === "NOT_AUTHORIZED") return new LocationPermissionError().message;
+  }
+  return locationErrorMessage(error);
+}
+
 /**
  * Starts watching the device GPS. Returns a stop function that clears the watch.
- * On native Android the plugin streams fixes; on web the browser Geolocation API is used.
+ * On native Android this uses a background-capable watcher (foreground service with a
+ * persistent notification, so sharing continues with the screen locked / app in background);
+ * if that plugin is unavailable it falls back to the foreground Capacitor Geolocation plugin.
+ * On web the browser Geolocation API is used.
  */
 export async function watchDevicePosition(
   onPosition: (position: DevicePosition) => void,
@@ -111,6 +142,41 @@ export async function watchDevicePosition(
 ): Promise<() => void> {
   if (Capacitor.isNativePlatform()) {
     let stopped = false;
+    try {
+      const watcherId = await BackgroundGeolocation.addWatcher(
+        {
+          backgroundTitle: "A Boleia — localização em direto",
+          backgroundMessage: "A tua localização está a ser partilhada com a boleia. Toca para abrir a app.",
+          requestPermissions: false,
+          stale: false,
+          distanceFilter: 5,
+        },
+        (location, error) => {
+          if (stopped) return;
+          if (error) {
+            onError(backgroundErrorMessage(error));
+            return;
+          }
+          if (!location) return;
+          const position = normalizeBackgroundLocation(location);
+          if (position) onPosition(position);
+        },
+      );
+      return () => {
+        if (stopped) return;
+        stopped = true;
+        void BackgroundGeolocation.removeWatcher({ id: watcherId }).catch(() => {});
+      };
+    } catch (error) {
+      if (typeof error === "object" && error !== null && "code" in error) {
+        if (String((error as { code?: unknown }).code ?? "") === "NOT_AUTHORIZED") {
+          onError(backgroundErrorMessage(error));
+          return () => {};
+        }
+      }
+      // Fall through to the foreground-only Capacitor Geolocation watcher.
+    }
+
     const emit = (raw: Position | null, error?: unknown) => {
       if (stopped) return;
       if (error) {
@@ -126,8 +192,8 @@ export async function watchDevicePosition(
         enableHighAccuracy: true,
         timeout: 20000,
         maximumAge: 2000,
-        interval: 5000,
-        minimumUpdateInterval: 3000,
+        interval: 3000,
+        minimumUpdateInterval: 2000,
       },
       emit,
     );

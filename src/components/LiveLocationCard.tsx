@@ -1,15 +1,19 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
-import type { DeviceLocation, Ride } from "../domain/carpooling";
-import { openMapLocation } from "../location";
+import type { Booking, DeviceLocation, Ride, Route } from "../domain/carpooling";
+import { distanceMeters, openMapLocation } from "../location";
 import { theme } from "../theme";
 import { PrimaryButton } from "./PrimaryButton";
+import { RideLiveMap } from "./RideLiveMap";
 
 export interface LiveLocationCardProps {
   ride: Ride;
+  route: Route;
   currentUserId: string;
   isParticipant: boolean;
   locations: DeviceLocation[];
+  bookings: Booking[];
+  streamConnected: boolean;
   sharing: boolean;
   starting: boolean;
   lastSentAt: string | null;
@@ -19,6 +23,8 @@ export interface LiveLocationCardProps {
 }
 
 const STALE_AFTER_MS = 2 * 60 * 1000;
+const NEAR_DISTANCE_M = 250;
+const AVERAGE_SPEED_KMH = 22;
 
 function formatAge(recordedAt: string, now: number): string {
   const ms = Date.parse(recordedAt);
@@ -35,6 +41,20 @@ function formatCoord(value: number): string {
   return value.toFixed(5).replace(".", ",");
 }
 
+function formatDistance(meters: number): string {
+  if (meters < 1000) return `${Math.round(meters)} m`;
+  const km = meters / 1000;
+  return `${km.toFixed(km < 10 ? 1 : 0).replace(".", ",")} km`;
+}
+
+function formatEta(meters: number): string {
+  const minutes = Math.max(1, Math.round((meters / 1000 / AVERAGE_SPEED_KMH) * 60));
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest > 0 ? `${hours} h ${rest} min` : `${hours} h`;
+}
+
 function locationLabel(location: DeviceLocation, ride: Ride, currentUserId: string): string {
   if (location.user_id === currentUserId) {
     return location.role === "driver" ? "Tu (motorista)" : "Tu (passageiro)";
@@ -46,9 +66,12 @@ function locationLabel(location: DeviceLocation, ride: Ride, currentUserId: stri
 
 export function LiveLocationCard({
   ride,
+  route,
   currentUserId,
   isParticipant,
   locations,
+  bookings,
+  streamConnected,
   sharing,
   starting,
   lastSentAt,
@@ -75,6 +98,16 @@ export function LiveLocationCard({
     [locations, currentUserId],
   );
 
+  const ownPickup = useMemo(() => {
+    const booking = bookings.find(
+      (item) =>
+        item.ride_id === ride.ride_id &&
+        item.passenger_id === currentUserId &&
+        (item.status === "confirmed" || item.status === "completed"),
+    );
+    return booking ? { lat: booking.pickup_lat, lng: booking.pickup_lng, name: booking.pickup_name } : null;
+  }, [bookings, ride.ride_id, currentUserId]);
+
   if (!isParticipant || (ride.status !== "active" && ride.status !== "full")) return null;
 
   const ownLocation = orderedLocations.find((location) => location.user_id === currentUserId) ?? null;
@@ -82,6 +115,20 @@ export function LiveLocationCard({
   const emptyDetail = isDriver
     ? "Os passageiros confirmados ainda não partilharam a localização."
     : "O motorista ainda não partilhou a localização.";
+  // Reference point to compute distances: my own fix when sharing, otherwise the
+  // pickup point of my confirmed booking (passenger not sharing yet).
+  const viewerTarget = ownLocation
+    ? { lat: ownLocation.lat, lng: ownLocation.lng, label: "de ti" }
+    : !isDriver && ownPickup
+      ? { lat: ownPickup.lat, lng: ownPickup.lng, label: `do ponto de subida (${ownPickup.name})` }
+      : null;
+  const driverLocation = !isDriver
+    ? orderedLocations.find((location) => location.role === "driver" && location.user_id !== currentUserId) ?? null
+    : null;
+  const driverDistance =
+    driverLocation && viewerTarget
+      ? distanceMeters(driverLocation.lat, driverLocation.lng, viewerTarget.lat, viewerTarget.lng)
+      : null;
 
   return (
     <View style={styles.card}>
@@ -96,9 +143,18 @@ export function LiveLocationCard({
       </View>
       <Text style={styles.description}>
         {isDriver
-          ? "Partilha o GPS deste telemóvel para os passageiros te verem, e acompanha a localização de quem já partilhou."
+          ? "Partilha o GPS deste telemóvel para os passageiros te verem, e acompanha no mapa a localização de quem já partilhou."
           : "Partilha o GPS deste telemóvel para o motorista te localizar. Só o motorista e os passageiros confirmados veem a localização."}
       </Text>
+
+      <RideLiveMap ride={ride} route={route} locations={orderedLocations} currentUserId={currentUserId} />
+
+      <View style={styles.mapStatusRow}>
+        <View style={[styles.statusDot, streamConnected ? styles.statusDotLive : styles.statusDotIdle]} />
+        <Text style={styles.mapStatusText}>
+          {streamConnected ? "Atualização em tempo real" : "A sincronizar localizações..."}
+        </Text>
+      </View>
 
       {sharing ? (
         <View style={styles.sharingBox}>
@@ -114,6 +170,10 @@ export function LiveLocationCard({
               {ownLocation.accuracy_m !== null ? ` · precisão ±${Math.round(ownLocation.accuracy_m)} m` : ""}
             </Text>
           ) : null}
+          <Text style={styles.sharingNote}>
+            No Android podes bloquear o ecrã ou sair da app: a partilha continua e fica uma notificação visível enquanto
+            estiveres a partilhar.
+          </Text>
         </View>
       ) : null}
 
@@ -127,6 +187,22 @@ export function LiveLocationCard({
         onPress={sharing ? onStopSharing : onStartSharing}
         disabled={starting}
       />
+
+      {driverDistance !== null && driverLocation && viewerTarget ? (
+        <View style={[styles.distanceBanner, driverDistance <= NEAR_DISTANCE_M && styles.distanceBannerNear]}>
+          <Text style={styles.distanceTitle}>
+            {driverDistance <= NEAR_DISTANCE_M
+              ? driverLocation.speed_mps !== null && driverLocation.speed_mps > 1.5
+                ? "O motorista está muito perto!"
+                : "O motorista está no local ou muito perto!"
+              : "O motorista está a caminho"}
+          </Text>
+          <Text style={styles.distanceDetail}>
+            {formatDistance(driverDistance)} {viewerTarget.label} · chegada aprox. {formatEta(driverDistance)} ·{" "}
+            {formatAge(driverLocation.recorded_at, now)}
+          </Text>
+        </View>
+      ) : null}
 
       <View style={styles.list}>
         <Text style={styles.sectionLabel}>
@@ -142,6 +218,13 @@ export function LiveLocationCard({
             if (location.accuracy_m !== null) details.push(`precisão ±${Math.round(location.accuracy_m)} m`);
             if (location.speed_mps !== null && location.speed_mps > 0.5) {
               details.push(`${Math.round(location.speed_mps * 3.6)} km/h`);
+            }
+            if (location.user_id !== currentUserId && viewerTarget) {
+              const distance = distanceMeters(location.lat, location.lng, viewerTarget.lat, viewerTarget.lng);
+              details.push(`${formatDistance(distance)} ${viewerTarget.label}`);
+              if (location.user_id === driverLocation?.user_id) {
+                details.push(`~${formatEta(distance)}`);
+              }
             }
             const ageText = formatAge(location.recorded_at, now);
             if (ageText) details.push(ageText);
@@ -176,8 +259,8 @@ export function LiveLocationCard({
       </View>
 
       <Text style={styles.privacyNote}>
-        A localização é guardada apenas enquanto a boleia está ativa e para quando a partilha é desligada ou a viagem
-        termina. O GPS pode falhar dentro de edifícios ou com pouca cobertura.
+        A localização é partilhada em direto só com o motorista e os passageiros confirmados desta boleia. Para quando
+        desligas a partilha ou a viagem termina. O GPS pode falhar dentro de edifícios ou com pouca cobertura.
       </Text>
     </View>
   );
@@ -205,6 +288,11 @@ const styles = StyleSheet.create({
   liveDot: { width: 8, height: 8, borderRadius: theme.radius.pill, backgroundColor: theme.colors.primary },
   livePillText: { ...theme.typography.caption, color: theme.colors.primary, fontSize: 10 },
   description: { ...theme.typography.small },
+  mapStatusRow: { flexDirection: "row", alignItems: "center", gap: theme.spacing.xs, marginTop: -4 },
+  statusDot: { width: 8, height: 8, borderRadius: theme.radius.pill },
+  statusDotLive: { backgroundColor: theme.colors.primary },
+  statusDotIdle: { backgroundColor: theme.colors.textMuted },
+  mapStatusText: { ...theme.typography.small, fontSize: 11, color: theme.colors.textMuted },
   sharingBox: {
     backgroundColor: theme.colors.primarySoft,
     borderRadius: theme.radius.md,
@@ -213,7 +301,19 @@ const styles = StyleSheet.create({
   },
   sharingTitle: { ...theme.typography.smallStrong, color: theme.colors.primary },
   sharingMeta: { ...theme.typography.small, fontSize: 12 },
+  sharingNote: { ...theme.typography.small, fontSize: 11, color: theme.colors.textMuted, marginTop: theme.spacing.xs },
   error: { ...theme.typography.smallStrong, color: theme.colors.danger },
+  distanceBanner: {
+    backgroundColor: theme.colors.background,
+    borderRadius: theme.radius.md,
+    padding: theme.spacing.md,
+    gap: 2,
+    borderLeftWidth: 4,
+    borderLeftColor: theme.colors.primary,
+  },
+  distanceBannerNear: { backgroundColor: theme.colors.accentSoft, borderLeftColor: theme.colors.accent },
+  distanceTitle: { ...theme.typography.smallStrong, color: theme.colors.text },
+  distanceDetail: { ...theme.typography.small, fontSize: 12 },
   list: { gap: theme.spacing.sm },
   sectionLabel: { ...theme.typography.caption, marginTop: theme.spacing.xs },
   empty: { ...theme.typography.small, fontSize: 12 },
