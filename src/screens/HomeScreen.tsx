@@ -24,6 +24,8 @@ export interface HomeScreenProps {
   onSelectPopular: (route: PopularRoute) => void;
   onOpenMyRides: () => void;
   onOpenChats: () => void;
+  onOpenPublishRequest: () => void;
+  onOpenRequests: (tab?: "mine" | "feed") => void;
   conversationsCount: number;
 }
 
@@ -35,6 +37,8 @@ export function HomeScreen({
   onSelectPopular,
   onOpenMyRides,
   onOpenChats,
+  onOpenPublishRequest,
+  onOpenRequests,
   conversationsCount,
 }: HomeScreenProps) {
   const update = (patch: Partial<SearchFilters>) => onChangeFilters({ ...filters, ...patch });
@@ -175,6 +179,37 @@ export function HomeScreen({
           </Pressable>
         </View>
 
+        <View style={[styles.quickRow, styles.quickRowLast]}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={onOpenPublishRequest}
+            style={({ pressed }) => [styles.quickCard, styles.quickCardAccent, pressed && styles.pressed]}
+          >
+            <View style={[styles.quickIconCircle, styles.quickIconAccent]}>
+              <Text style={[styles.quickIcon, styles.quickIconAccentText]}>＋</Text>
+            </View>
+            <View style={styles.quickCopy}>
+              <Text style={styles.quickTitle}>Publicar pedido</Text>
+              <Text style={styles.quickSubtitle}>Diz onde vais e quanto ofereces</Text>
+            </View>
+            <Text style={styles.quickArrow}>›</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => onOpenRequests("feed")}
+            style={({ pressed }) => [styles.quickCard, pressed && styles.pressed]}
+          >
+            <View style={styles.quickIconCircle}>
+              <Text style={styles.quickIcon}>⇄</Text>
+            </View>
+            <View style={styles.quickCopy}>
+              <Text style={styles.quickTitle}>Pedidos de passageiros</Text>
+              <Text style={styles.quickSubtitle}>Aceita ou contrapropõe viagens</Text>
+            </View>
+            <Text style={styles.quickArrow}>›</Text>
+          </Pressable>
+        </View>
+
         <View style={styles.sectionHeader}>
           <Text style={styles.sectionTitle}>Rotas populares</Text>
           {popularRoutes.length > 0 ? <Text style={styles.sectionHint}>Toca para procurar</Text> : null}
@@ -276,7 +311,11 @@ const styles = StyleSheet.create({
   rowFields: { flexDirection: "row", gap: theme.spacing.md },
   flexField: { flex: 1, minWidth: 0 },
   fieldsHint: { ...theme.typography.small, fontSize: 12, marginTop: -theme.spacing.sm, marginBottom: theme.spacing.md },
-  quickRow: { flexDirection: "row", flexWrap: "wrap", gap: theme.spacing.md, marginBottom: theme.spacing.xl },
+  quickRow: { flexDirection: "row", flexWrap: "wrap", gap: theme.spacing.md, marginBottom: theme.spacing.md },
+  quickRowLast: { marginBottom: theme.spacing.xl },
+  quickCardAccent: { borderColor: theme.colors.primary, backgroundColor: theme.colors.primarySoft },
+  quickIconAccent: { backgroundColor: theme.colors.primary },
+  quickIconAccentText: { color: theme.colors.onPrimary },
   quickCard: {
     flexGrow: 1,
     flexBasis: 220,

@@ -15,7 +15,7 @@ export interface MapMarkerData extends GeoPoint {
   isSelf: boolean;
 }
 
-export type LiveMapProvider = "google" | "osm";
+export type LiveMapProvider = "google" | "maplibre" | "osm";
 
 export interface LiveMapController {
   provider: LiveMapProvider;
@@ -341,17 +341,340 @@ export function createLeafletMapController(container: HTMLElement): LiveMapContr
 }
 
 // ---------------------------------------------------------------------------
-// Google Maps JavaScript API (used when EXPO_PUBLIC_GOOGLE_MAPS_API_KEY is set)
+// MapLibre GL JS + OpenFreeMap (production map; loaded from CDN so Metro/Expo
+// bundles stay unchanged; falls back to Leaflet/OSM when CDN or WebGL fails)
 // ---------------------------------------------------------------------------
 
-type GoogleMapsNamespace = any;
+type MapLibreNamespace = any;
 
 declare global {
   interface Window {
     google?: { maps?: GoogleMapsNamespace };
     gm_authFailure?: () => void;
+    maplibregl?: MapLibreNamespace;
   }
 }
+
+const MAPLIBRE_JS_URL = "https://cdn.jsdelivr.net/npm/maplibre-gl@5/dist/maplibre-gl.js";
+const MAPLIBRE_CSS_URL = "https://cdn.jsdelivr.net/npm/maplibre-gl@5/dist/maplibre-gl.css";
+const OPENFREEMAP_STYLE_URL = "https://tiles.openfreemap.org/styles/bright";
+const MAPLIBRE_LOAD_TIMEOUT_MS = 12000;
+
+let mapLibreLoader: Promise<MapLibreNamespace> | null = null;
+
+function ensureMapLibreCss(): void {
+  if (typeof document === "undefined") return;
+  if (document.getElementById("a-boleia-maplibre-css")) return;
+  const link = document.createElement("link");
+  link.id = "a-boleia-maplibre-css";
+  link.rel = "stylesheet";
+  link.href = MAPLIBRE_CSS_URL;
+  document.head.appendChild(link);
+}
+
+/** Loads MapLibre GL JS from jsDelivr once; resolves with window.maplibregl. */
+export function loadMapLibre(): Promise<MapLibreNamespace> {
+  if (typeof window === "undefined") return Promise.reject(new Error("Sem janela para carregar o mapa."));
+  if (window.maplibregl) return Promise.resolve(window.maplibregl);
+  if (mapLibreLoader) return mapLibreLoader;
+
+  ensureMapLibreCss();
+  mapLibreLoader = new Promise<MapLibreNamespace>((resolve, reject) => {
+    const existing = document.getElementById("a-boleia-maplibre-js") as HTMLScriptElement | null;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (error) reject(error);
+      else if (window.maplibregl) resolve(window.maplibregl);
+      else reject(new Error("MapLibre não ficou disponível."));
+    };
+
+    timer = setTimeout(() => finish(new Error("Tempo esgotado a carregar o MapLibre.")), MAPLIBRE_LOAD_TIMEOUT_MS);
+
+    if (existing) {
+      existing.addEventListener("load", () => finish(), { once: true });
+      existing.addEventListener("error", () => finish(new Error("Não foi possível carregar o MapLibre.")), { once: true });
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.id = "a-boleia-maplibre-js";
+    script.async = true;
+    script.src = MAPLIBRE_JS_URL;
+    script.onload = () => finish();
+    script.onerror = () => {
+      script.remove();
+      finish(new Error("Não foi possível carregar o MapLibre."));
+    };
+    document.head.appendChild(script);
+  }).catch((error) => {
+    mapLibreLoader = null;
+    throw error;
+  });
+
+  return mapLibreLoader;
+}
+
+/** Applies light brand tweaks (green water/parks, soft background) to OpenFreeMap bright. */
+function tweakOpenFreeMapStyle(style: any): any {
+  if (!style || !Array.isArray(style.layers)) return style;
+  const layers = style.layers.map((layer: any) => {
+    if (!layer || !layer.paint || typeof layer.paint !== "object") return layer;
+    const id = String(layer.id ?? "");
+    const paint: Record<string, unknown> = { ...layer.paint };
+    let changed = false;
+    const set = (key: string, value: string) => {
+      if (typeof paint[key] === "string") {
+        paint[key] = value;
+        changed = true;
+      }
+    };
+    if (id === "background") {
+      set("background-color", "#F4F7F5");
+    } else if (id === "water" || id === "water-intermittent") {
+      set("fill-color", "#D7EEE8");
+    } else if (id.startsWith("waterway")) {
+      set("line-color", "#B2DDD1");
+    } else if (id === "park" || id === "landcover-grass" || id === "landcover-grass-park") {
+      set("fill-color", "#E1F3E9");
+    } else if (id === "landcover-wood") {
+      set("fill-color", "#D2ECDF");
+    } else if (id === "landcover-sand") {
+      set("fill-color", "#FFF4D6");
+    }
+    return changed ? { ...layer, paint } : layer;
+  });
+  return { ...style, layers };
+}
+
+async function loadOpenFreeMapStyle(): Promise<string | Record<string, unknown>> {
+  if (typeof fetch !== "function" || typeof AbortController === "undefined") return OPENFREEMAP_STYLE_URL;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const response = await fetch(OPENFREEMAP_STYLE_URL, {
+      signal: controller.signal,
+      headers: { Accept: "application/json" },
+    });
+    if (!response.ok) return OPENFREEMAP_STYLE_URL;
+    const style = await response.json();
+    return tweakOpenFreeMapStyle(style);
+  } catch {
+    // If the style JSON cannot be fetched, let MapLibre load the URL directly.
+    return OPENFREEMAP_STYLE_URL;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function createMapLibreMarkerElement(marker: MapMarkerData): HTMLDivElement {
+  const el = document.createElement("div");
+  el.style.width = "38px";
+  el.style.height = "38px";
+  el.style.cursor = "pointer";
+  el.style.userSelect = "none";
+  el.title = marker.label;
+  el.setAttribute("aria-label", marker.label);
+  el.innerHTML = markerSvg(marker);
+  return el;
+}
+
+export async function createMapLibreMapController(container: HTMLElement): Promise<LiveMapController> {
+  const maplibregl = await loadMapLibre();
+  ensureMapLibreCss();
+  const style = await loadOpenFreeMapStyle();
+
+  container.innerHTML = "";
+  let map: any;
+  try {
+    map = new maplibregl.Map({
+      container,
+      style,
+      center: [LUANDA.lng, LUANDA.lat],
+      zoom: 12,
+      attributionControl: true,
+      dragRotate: false,
+      pitchWithRotate: false,
+      touchPitch: false,
+    });
+  } catch (error) {
+    container.innerHTML = "";
+    throw error;
+  }
+
+  const abortController = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const discard = () => {
+    try {
+      abortController?.abort();
+      map.remove();
+    } catch {
+      // ignore cleanup errors
+    }
+    container.innerHTML = "";
+  };
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error("Tempo esgotado a preparar o mapa."));
+      }, 10000);
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
+      };
+      map.once("load", () => finish());
+      if (abortController) {
+        abortController.signal.addEventListener("abort", () => finish(new Error("Mapa cancelado.")), { once: true });
+      }
+    });
+
+    map.addSource("boleia-route", {
+      type: "geojson",
+      data: { type: "FeatureCollection", features: [] },
+    });
+    map.addLayer({
+      id: "boleia-route-casing",
+      type: "line",
+      source: "boleia-route",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": "#FFFFFF", "line-width": 8, "line-opacity": 0.9 },
+    });
+    map.addLayer({
+      id: "boleia-route-line",
+      type: "line",
+      source: "boleia-route",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": "#00A86B", "line-width": 4.5, "line-opacity": 0.92 },
+    });
+  } catch (error) {
+    discard();
+    throw error;
+  }
+
+  const markerEntries = new Map<string, { marker: any; element: HTMLDivElement; sig: string }>();
+  let currentMarkers: MapMarkerData[] = [];
+  let currentRoute: GeoPoint[] = [];
+  let lastRouteKey = "";
+  let fitted = false;
+  let destroyed = false;
+
+  const fitView = () => {
+    if (destroyed) return;
+    const live = currentMarkers.filter((marker) => marker.kind === "driver" || marker.kind === "passenger");
+    const focus: GeoPoint[] = live.length > 0 ? live : currentMarkers.length > 0 ? currentMarkers : currentRoute;
+    if (focus.length === 0) {
+      map.jumpTo({ center: [LUANDA.lng, LUANDA.lat], zoom: 12 });
+      return;
+    }
+    if (focus.length === 1) {
+      map.easeTo({ center: [focus[0].lng, focus[0].lat], zoom: 15, duration: 350 });
+      return;
+    }
+    const bounds = new maplibregl.LngLatBounds();
+    for (const point of focus) bounds.extend([point.lng, point.lat]);
+    map.fitBounds(bounds, { padding: 46, maxZoom: 16, duration: 450 });
+  };
+
+  const resizeTimer = setTimeout(() => {
+    if (!destroyed) map.resize();
+  }, 60);
+  let observer: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== "undefined") {
+    observer = new ResizeObserver(() => {
+      if (!destroyed) map.resize();
+    });
+    observer.observe(container);
+  }
+
+  return {
+    provider: "maplibre",
+    setData(markers, routePoints) {
+      if (destroyed) return;
+      currentMarkers = markers;
+      currentRoute = routePoints;
+
+      const present = new Set<string>();
+      for (const marker of markers) {
+        present.add(marker.id);
+        const sig = markerSignature(marker);
+        const existing = markerEntries.get(marker.id);
+        if (existing) {
+          existing.marker.setLngLat([marker.lng, marker.lat]);
+          if (existing.sig !== sig) {
+            existing.element.innerHTML = markerSvg(marker);
+            existing.element.title = marker.label;
+            existing.element.setAttribute("aria-label", marker.label);
+            existing.sig = sig;
+          }
+        } else {
+          const element = createMapLibreMarkerElement(marker);
+          const created = new maplibregl.Marker({ element })
+            .setLngLat([marker.lng, marker.lat])
+            .addTo(map);
+          markerEntries.set(marker.id, { marker: created, element, sig });
+        }
+      }
+      for (const [id, entry] of [...markerEntries.entries()]) {
+        if (present.has(id)) continue;
+        entry.marker.remove();
+        markerEntries.delete(id);
+      }
+
+      const nextRouteKey = routeSignature(routePoints);
+      if (nextRouteKey !== lastRouteKey) {
+        lastRouteKey = nextRouteKey;
+        const source = map.getSource("boleia-route");
+        if (source) {
+          source.setData(
+            routePoints.length >= 2
+              ? {
+                  type: "Feature",
+                  properties: {},
+                  geometry: {
+                    type: "LineString",
+                    coordinates: routePoints.map((point) => [point.lng, point.lat]),
+                  },
+                }
+              : { type: "FeatureCollection", features: [] },
+          );
+        }
+      }
+
+      if (!fitted && (markers.length > 0 || routePoints.length > 0)) {
+        fitted = true;
+        fitView();
+      }
+    },
+    fit: fitView,
+    destroy() {
+      destroyed = true;
+      clearTimeout(resizeTimer);
+      observer?.disconnect();
+      markerEntries.clear();
+      try {
+        map.remove();
+      } catch {
+        // ignore cleanup errors
+      }
+      container.innerHTML = "";
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Google Maps JavaScript API (used when EXPO_PUBLIC_GOOGLE_MAPS_API_KEY is set)
+// ---------------------------------------------------------------------------
+
+type GoogleMapsNamespace = any;
 
 let googleLoader: Promise<GoogleMapsNamespace> | null = null;
 

@@ -118,6 +118,10 @@ export function routeFromRow(row) {
     weekdays: JSON.parse(row.weekdays_json),
     departure_time: row.departure_time,
     return_time: row.return_time ?? null,
+    kind: row.kind === "official" ? "official" : "driver",
+    visibility: row.visibility === "public" ? "public" : "private",
+    provider: row.provider || "osrm",
+    waypoints_hash: row.waypoints_hash || "",
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -138,8 +142,72 @@ export function bookingFromRow(row) {
     distance_km: row.distance_km,
     total_price_kz: row.total_price_kz,
     status: row.status,
+    request_id: row.request_id ?? null,
+    offer_id: row.offer_id ?? null,
     created_at: row.created_at,
   };
+}
+
+/**
+ * Converts a trip request row. The exact pickup point is hidden from drivers until one of
+ * their offers is accepted (or they are the requesting passenger).
+ */
+export function requestFromRow(row, { includeExact = false } = {}) {
+  const hasExact =
+    row.exact_pickup_name && Number.isFinite(row.exact_pickup_lat) && Number.isFinite(row.exact_pickup_lng);
+  return {
+    request_id: row.request_id,
+    passenger_id: row.passenger_id,
+    origin: { name: row.origin_name, lat: row.origin_lat, lng: row.origin_lng },
+    exact_pickup:
+      includeExact && hasExact
+        ? { name: row.exact_pickup_name, lat: row.exact_pickup_lat, lng: row.exact_pickup_lng }
+        : null,
+    destination: { name: row.destination_name, lat: row.destination_lat, lng: row.destination_lng },
+    departure_at: row.departure_at,
+    seats: row.seats,
+    offered_price_kz: row.offered_price_kz,
+    max_detour_min: row.max_detour_min,
+    status: row.status,
+    notes: row.notes || "",
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+export function offerFromRow(row) {
+  return {
+    offer_id: row.offer_id,
+    request_id: row.request_id,
+    driver_id: row.driver_id,
+    ride_id: row.ride_id,
+    price_kz: row.price_kz,
+    pickup: { name: row.pickup_name, lat: row.pickup_lat, lng: row.pickup_lng },
+    detour_min: row.detour_min,
+    detour_km: row.detour_km,
+    route_duration_min: row.route_duration_min,
+    route_distance_km: row.route_distance_km,
+    status: row.status,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+/** Marks open passenger requests past their departure time as expired. */
+export function expireStaleRequests(db, nowMs = Date.now()) {
+  const rows = db.prepare("SELECT request_id, departure_at FROM trip_requests WHERE status = 'open'").all();
+  const expired = rows.filter((row) => Date.parse(row.departure_at) <= nowMs);
+  for (const row of expired) {
+    const stamp = nowIso();
+    db.prepare("UPDATE trip_requests SET status = 'expired', updated_at = ? WHERE request_id = ?").run(
+      stamp,
+      row.request_id,
+    );
+    db.prepare(
+      "UPDATE request_offers SET status = 'expired', updated_at = ? WHERE request_id = ? AND status = 'pending'",
+    ).run(stamp, row.request_id);
+  }
+  return expired.length;
 }
 
 export function paymentFromRow(row) {
@@ -277,8 +345,12 @@ export function getRideDomain(db, rideId, baseUrl) {
 
   const passengerRows = db
     .prepare(
-      `SELECT b.booking_id, b.pickup_name, b.seats_booked, u.*
-       FROM bookings b JOIN users u ON u.user_id = b.passenger_id
+      `SELECT b.booking_id, b.pickup_name,
+              COALESCE(tr.origin_name, b.pickup_name) AS public_pickup_name,
+              b.seats_booked, u.*
+       FROM bookings b
+       JOIN users u ON u.user_id = b.passenger_id
+       LEFT JOIN trip_requests tr ON tr.request_id = b.request_id
        WHERE b.ride_id = ? AND b.status IN ('confirmed', 'completed')
        ORDER BY b.created_at ASC`,
     )
@@ -286,7 +358,7 @@ export function getRideDomain(db, rideId, baseUrl) {
 
   const passengers = passengerRows.map((p) => ({
     ...publicProfileFromRow(p, baseUrl),
-    pickup_zone: p.pickup_name,
+    pickup_zone: p.public_pickup_name || p.pickup_name,
     seats_booked: p.seats_booked,
   }));
   const occupied = passengers.reduce((sum, p) => sum + p.seats_booked, 0);
@@ -338,6 +410,42 @@ export function expireStaleRides(db, nowMs = Date.now()) {
          WHERE status = 'pending' AND booking_id IN (SELECT booking_id FROM bookings WHERE ride_id = ?)`,
       ).run(stamp, row.ride_id);
       db.prepare("UPDATE threads SET status = 'closed' WHERE ride_id = ? AND status = 'active'").run(row.ride_id);
+      db.prepare(
+        "UPDATE request_offers SET status = 'declined', updated_at = ? WHERE ride_id = ? AND status = 'pending'",
+      ).run(stamp, row.ride_id);
+      const acceptedOffers = db
+        .prepare("SELECT * FROM request_offers WHERE ride_id = ? AND status = 'accepted'")
+        .all(row.ride_id);
+      for (const offer of acceptedOffers) {
+        db.prepare("UPDATE request_offers SET status = 'withdrawn', updated_at = ? WHERE offer_id = ?").run(
+          stamp,
+          offer.offer_id,
+        );
+        const requestRow = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(offer.request_id);
+        if (requestRow && requestRow.status === "accepted") {
+          const nextStatus = Date.parse(requestRow.departure_at) > nowMs ? "open" : "expired";
+          db.prepare("UPDATE trip_requests SET status = ?, updated_at = ? WHERE request_id = ?").run(
+            nextStatus,
+            stamp,
+            requestRow.request_id,
+          );
+        }
+      }
+      const linkedRequests = db
+        .prepare(
+          `SELECT DISTINCT tr.request_id, tr.departure_at FROM trip_requests tr
+           JOIN bookings b ON b.request_id = tr.request_id
+           WHERE b.ride_id = ? AND tr.status = 'accepted'`,
+        )
+        .all(row.ride_id);
+      for (const requestRow of linkedRequests) {
+        const nextStatus = Date.parse(requestRow.departure_at) > nowMs ? "open" : "expired";
+        db.prepare("UPDATE trip_requests SET status = ?, updated_at = ? WHERE request_id = ?").run(
+          nextStatus,
+          stamp,
+          requestRow.request_id,
+        );
+      }
       db.exec("COMMIT");
     } catch (error) {
       try {

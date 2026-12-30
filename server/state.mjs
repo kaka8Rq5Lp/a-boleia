@@ -1,14 +1,18 @@
+import { canPublishRide } from "../src/domain/carpooling.ts";
 import {
   bookingFromRow,
+  expireStaleRequests,
   expireStaleRides,
   getRideDeviceLocations,
   getRideDomain,
   getVehicleRow,
   messageFromRow,
   nowIso,
+  offerFromRow,
   paymentFromRow,
   publicProfileFromRow,
   ratingFromRow,
+  requestFromRow,
   routeFromRow,
   threadFromRow,
   userToDomain,
@@ -19,9 +23,13 @@ import {
 /** Builds the full synchronised snapshot for a signed-in, complete user. */
 export function buildState(db, userRow, baseUrl) {
   expireStaleRides(db);
+  expireStaleRequests(db);
 
   const meRow = db.prepare("SELECT * FROM users WHERE user_id = ?").get(userRow.user_id);
   if (!meRow) return null;
+  const meDomain = userToDomain(meRow, baseUrl);
+  const canDrive = canPublishRide(meDomain);
+  const isAdmin = Boolean(meRow.is_admin);
 
   const rideRows = db
     .prepare(
@@ -34,20 +42,42 @@ export function buildState(db, userRow, baseUrl) {
     .all(meRow.user_id, meRow.user_id);
 
   const rides = [];
-  const routeIds = new Set();
+  const rideRouteIds = new Set();
   for (const row of rideRows) {
     const ride = getRideDomain(db, row.ride_id, baseUrl);
     if (ride) {
       rides.push(ride);
-      routeIds.add(ride.route_id);
+      rideRouteIds.add(ride.route_id);
     }
   }
 
+  // Routes visible to this user: routes of visible rides, own routes, public routes,
+  // official routes and routes attached to requests they made offers on.
+  const offerRouteIds = new Set(
+    db
+      .prepare(
+        `SELECT DISTINCT r.route_id FROM request_offers o
+         JOIN rides r ON r.ride_id = o.ride_id
+         WHERE o.driver_id = ?`,
+      )
+      .all(meRow.user_id)
+      .map((row) => row.route_id),
+  );
+  const allRouteRows = db.prepare("SELECT * FROM routes WHERE active = 1 ORDER BY created_at DESC").all();
   const routes = [];
-  for (const routeId of routeIds) {
-    const routeRow = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(routeId);
-    if (routeRow) routes.push(routeFromRow(routeRow));
+  const seenRouteIds = new Set();
+  for (const row of allRouteRows) {
+    const visible =
+      rideRouteIds.has(row.route_id) ||
+      offerRouteIds.has(row.route_id) ||
+      row.driver_id === meRow.user_id ||
+      row.visibility === "public" ||
+      row.kind === "official";
+    if (!visible) continue;
+    seenRouteIds.add(row.route_id);
+    routes.push(routeFromRow(row));
   }
+  const admin_routes = isAdmin ? allRouteRows.map(routeFromRow) : [];
 
   const bookingRows = db
     .prepare(
@@ -57,6 +87,58 @@ export function buildState(db, userRow, baseUrl) {
     )
     .all(meRow.user_id, meRow.user_id);
   const bookings = bookingRows.map(bookingFromRow);
+
+  // Trip requests and driver offers.
+  const offerRows = db
+    .prepare(
+      `SELECT * FROM request_offers
+       WHERE driver_id = ?
+          OR request_id IN (SELECT request_id FROM trip_requests WHERE passenger_id = ?)
+       ORDER BY created_at DESC`,
+    )
+    .all(meRow.user_id, meRow.user_id);
+  const myOfferRequestIds = new Set(
+    offerRows.filter((row) => row.driver_id === meRow.user_id).map((row) => row.request_id),
+  );
+  const requestRows = db
+    .prepare(
+      `SELECT DISTINCT tr.* FROM trip_requests tr
+       WHERE tr.passenger_id = ?
+          OR tr.status = 'open'
+          OR tr.request_id IN (SELECT request_id FROM request_offers WHERE driver_id = ?)
+       ORDER BY tr.departure_at ASC`,
+    )
+    .all(meRow.user_id, meRow.user_id);
+  const acceptedOfferByRequest = new Map();
+  for (const row of db
+    .prepare("SELECT * FROM request_offers WHERE status = 'accepted' ORDER BY updated_at DESC")
+    .all()) {
+    if (!acceptedOfferByRequest.has(row.request_id)) acceptedOfferByRequest.set(row.request_id, row);
+  }
+  const requests = [];
+  for (const row of requestRows) {
+    const isOwner = row.passenger_id === meRow.user_id;
+    const acceptedDriverId = acceptedOfferByRequest.get(row.request_id)?.driver_id;
+    const isAcceptedDriver = acceptedDriverId === meRow.user_id;
+    if (!isOwner && !isAcceptedDriver) {
+      // Open requests are only shown to verified drivers (or drivers that already offered).
+      if (row.status !== "open") continue;
+      if (!canDrive && !myOfferRequestIds.has(row.request_id)) continue;
+    }
+    const request = requestFromRow(row, { includeExact: isOwner || isAcceptedDriver });
+    const passengerRow = db.prepare("SELECT * FROM users WHERE user_id = ?").get(row.passenger_id);
+    if (passengerRow) request.passenger_public = publicProfileFromRow(passengerRow, baseUrl);
+    requests.push(request);
+  }
+  const visibleRequestIds = new Set(requests.map((item) => item.request_id));
+  const offers = offerRows
+    .filter((row) => visibleRequestIds.has(row.request_id))
+    .map((row) => {
+      const offer = offerFromRow(row);
+      const driverRow = db.prepare("SELECT * FROM users WHERE user_id = ?").get(row.driver_id);
+      if (driverRow) offer.driver_public = publicProfileFromRow(driverRow, baseUrl);
+      return offer;
+    });
 
   // Live GPS fixes shared by the driver and confirmed passengers (active rides only).
   const passengerRideIds = new Set(
@@ -116,6 +198,8 @@ export function buildState(db, userRow, baseUrl) {
     profileIds.add(thread.driver_id);
     profileIds.add(thread.passenger_id);
   }
+  for (const offer of offers) profileIds.add(offer.driver_id);
+  for (const request of requests) profileIds.add(request.passenger_id);
   profileIds.add(meRow.user_id);
   const profiles = {};
   for (const userId of profileIds) {
@@ -146,7 +230,7 @@ export function buildState(db, userRow, baseUrl) {
     .map(({ origin, destination, from_kz }) => ({ origin, destination, from_kz }));
 
   let pending_verifications = [];
-  if (meRow.is_admin) {
+  if (isAdmin) {
     const rows = db
       .prepare(
         `SELECT v.*, u.full_name, u.phone FROM verifications v
@@ -159,9 +243,9 @@ export function buildState(db, userRow, baseUrl) {
 
   return {
     server_time: nowIso(),
-    me: userToDomain(meRow, baseUrl),
+    me: meDomain,
     vehicle: vehicleToDomain(getVehicleRow(db, meRow.user_id), baseUrl),
-    is_admin: Boolean(meRow.is_admin),
+    is_admin: isAdmin,
     rides,
     routes,
     profiles,
@@ -173,5 +257,8 @@ export function buildState(db, userRow, baseUrl) {
     popular_routes,
     pending_verifications,
     device_locations,
+    requests,
+    offers,
+    admin_routes,
   };
 }

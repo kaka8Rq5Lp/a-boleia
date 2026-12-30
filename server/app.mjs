@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { angolaIso, buildDepartureIso, normalizeText, parseTimeLabel } from "../src/format.ts";
 import {
+  DEFAULT_MAX_DETOUR_MIN,
+  DETOUR_MIN_OPTIONS,
   ID_PREFIXES,
-  MAX_DETOUR_MIN,
+  MAX_DETOUR_KM,
   MIN_RIDE_PRICE_KZ,
   PRICE_ROUNDING_STEP_KZ,
   areBoardingPointsOnRouteInOrder,
@@ -14,6 +16,8 @@ import {
   isThreadForBooking,
   validateModel,
 } from "../src/domain/carpooling.ts";
+import { waypointsHash } from "./geo.mjs";
+import { computeDetour, effectiveMaxDetour, routeWaypoints } from "./matching.mjs";
 import { createAuth } from "./auth.mjs";
 import { reviewVerification } from "./admin.mjs";
 import { inTransaction } from "./db.mjs";
@@ -39,7 +43,9 @@ import {
   isProfileComplete,
   messageFromRow,
   nowIso,
+  offerFromRow,
   publicProfileFromRow,
+  requestFromRow,
   routeFromRow,
   threadFromRow,
   userToDomain,
@@ -49,6 +55,68 @@ import {
 import { buildState } from "./state.mjs";
 
 const cleanText = (value) => (typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "");
+const SUPPORTED_WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+function parseDetourMinutes(value, fallback = DEFAULT_MAX_DETOUR_MIN) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const minutes = Number(value);
+  if (!Number.isInteger(minutes) || !DETOUR_MIN_OPTIONS.includes(minutes)) {
+    throw unprocessable("O desvio adicional máximo tem de ser 0, 5 ou 10 minutos.", "invalid_detour");
+  }
+  return minutes;
+}
+
+function parseVisibility(value, fallback = "private") {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (value === "public" || value === "private") return value;
+  throw unprocessable("A visibilidade da rota tem de ser privada ou pública.", "invalid_visibility");
+}
+
+function parseWeekdays(value, recurring) {
+  if (!recurring) return [];
+  if (value === undefined || value === null) return ["mon", "tue", "wed", "thu", "fri"];
+  if (!Array.isArray(value)) throw unprocessable("Os dias da semana da rota são inválidos.", "invalid_weekdays");
+  const days = [...new Set(value.map((item) => String(item)))];
+  if (days.some((day) => !SUPPORTED_WEEKDAYS.includes(day))) {
+    throw unprocessable("Os dias da semana da rota são inválidos.", "invalid_weekdays");
+  }
+  return days;
+}
+
+function parseStopNames(body, { includeLegacy = false } = {}) {
+  if (body.stops !== undefined && body.stops !== null && !Array.isArray(body.stops)) {
+    throw unprocessable("As paragens têm de ser enviadas como uma lista.", "invalid_stops");
+  }
+  const names = [];
+  if (includeLegacy) {
+    const legacy = cleanText(body.stop_name);
+    if (legacy) names.push(legacy);
+  }
+  for (const stop of Array.isArray(body.stops) ? body.stops : []) {
+    const name = typeof stop === "string" ? cleanText(stop) : cleanText(stop?.name);
+    if (!name) throw unprocessable("Cada paragem precisa de um nome válido.", "invalid_stops");
+    names.push(name);
+  }
+  if (names.length > 10) throw unprocessable("Uma rota pode ter no máximo 10 paragens.", "invalid_stops");
+  return names;
+}
+
+function validatePlaceNames(originName, destinationName, stopNames) {
+  if (!originName || !destinationName) {
+    throw unprocessable("Indica a origem e o destino da rota.", "invalid_places");
+  }
+  const all = [originName, ...stopNames, destinationName];
+  if (all.some((name) => name.length > 80)) {
+    throw unprocessable("Os nomes dos locais não podem ter mais de 80 caracteres.", "invalid_places");
+  }
+  const normalized = all.map((name) => normalizeText(name));
+  if (normalized[0] === normalized[normalized.length - 1]) {
+    throw unprocessable("A origem e o destino têm de ser diferentes.", "invalid_places");
+  }
+  if (new Set(normalized).size !== normalized.length) {
+    throw unprocessable("As paragens têm de ser diferentes entre si, da origem e do destino.", "invalid_places");
+  }
+}
 
 async function readJsonBody(req, limit) {
   const chunks = [];
@@ -129,6 +197,198 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
     }
     return normalized;
   };
+
+  function insertRouteRow(record) {
+    db.prepare(
+      `INSERT INTO routes (route_id, driver_id, version, origin_json, destination_json, stops_json, distance_km,
+         duration_min, max_detour_min, polyline, is_recurring, weekdays_json, departure_time, return_time,
+         kind, visibility, provider, waypoints_hash, active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+    ).run(
+      record.route_id,
+      record.driver_id,
+      record.version,
+      JSON.stringify(record.origin),
+      JSON.stringify(record.destination),
+      JSON.stringify(record.stops),
+      record.distance_km,
+      record.duration_min,
+      record.max_detour_min,
+      record.polyline,
+      record.is_recurring ? 1 : 0,
+      JSON.stringify(record.weekdays),
+      record.departure_time,
+      record.return_time,
+      record.kind,
+      record.visibility,
+      record.provider,
+      record.waypoints_hash,
+      record.created_at,
+      record.updated_at,
+    );
+  }
+
+  async function buildRouteRecord({
+    ownerId,
+    originName,
+    destinationName,
+    stopNames,
+    maxDetourMin,
+    visibility,
+    kind,
+    timeLabel,
+    recurring,
+    weekdays,
+    returnTime = null,
+  }) {
+    validatePlaceNames(originName, destinationName, stopNames);
+    const origin = await geo.geocode(originName);
+    const stops = [];
+    for (let index = 0; index < stopNames.length; index += 1) {
+      const location = await geo.geocode(stopNames[index]);
+      stops.push({ ...location, order: index + 1 });
+    }
+    const destination = await geo.geocode(destinationName);
+    const waypoints = [origin, ...stops, destination];
+    const routed = await geo.route(waypoints);
+    const provider = routed.provider || (typeof geo.provider === "string" && geo.provider) || "osrm";
+    const stamp = nowIso();
+    const record = {
+      route_id: id(ID_PREFIXES.route),
+      driver_id: ownerId,
+      version: 1,
+      origin,
+      destination,
+      stops,
+      distance_km: routed.distance_km,
+      duration_min: routed.duration_min,
+      max_detour_min: maxDetourMin,
+      polyline: routed.polyline,
+      is_recurring: recurring,
+      weekdays,
+      departure_time: timeLabel,
+      return_time: returnTime,
+      kind,
+      visibility,
+      provider,
+      waypoints_hash: routed.waypoints_hash || waypointsHash(waypoints),
+      created_at: stamp,
+      updated_at: stamp,
+    };
+    const issues = validateModel("route", record);
+    if (issues.length > 0) {
+      throw unprocessable(
+        `Não foi possível validar a rota: ${issues.map((issue) => `${issue.path} ${issue.message}`).join("; ")}`,
+        "invalid_route",
+      );
+    }
+    return record;
+  }
+
+  async function routeRecordFromBody(ownerId, body, { kind = "driver", forcedVisibility = null } = {}) {
+    const originName = cleanText(body.origin_name);
+    const destinationName = cleanText(body.destination_name);
+    const stopNames = parseStopNames(body, { includeLegacy: true });
+    validatePlaceNames(originName, destinationName, stopNames);
+    const maxDetourMin = parseDetourMinutes(body.max_detour_min, DEFAULT_MAX_DETOUR_MIN);
+    const visibility =
+      forcedVisibility ?? parseVisibility(body.visibility ?? body.route_visibility, kind === "official" ? "public" : "private");
+    const recurring = Boolean(body.recurring ?? body.is_recurring);
+    const weekdays = parseWeekdays(body.weekdays, recurring);
+    const rawTime = cleanText(body.departure_time ?? body.time);
+    const timeLabel = rawTime ? parseTimeLabel(rawTime) : "07:00";
+    if (!timeLabel) throw unprocessable("Hora de partida inválida. Usa HH:MM.", "invalid_departure");
+    const rawReturn = cleanText(body.return_time);
+    let returnTime = null;
+    if (rawReturn) {
+      returnTime = parseTimeLabel(rawReturn);
+      if (!returnTime) throw unprocessable("Hora de regresso inválida. Usa HH:MM.", "invalid_departure");
+    }
+    return buildRouteRecord({
+      ownerId,
+      originName,
+      destinationName,
+      stopNames,
+      maxDetourMin,
+      visibility,
+      kind,
+      timeLabel,
+      recurring,
+      weekdays,
+      returnTime,
+    });
+  }
+
+  function requestWithProfile(row, includeExact, baseUrl) {
+    const request = requestFromRow(row, { includeExact });
+    const passengerRow = db.prepare("SELECT * FROM users WHERE user_id = ?").get(row.passenger_id);
+    if (passengerRow) request.passenger_public = publicProfileFromRow(passengerRow, baseUrl);
+    return request;
+  }
+
+  function reopenRequestAfterBookingCancel(booking, stamp) {
+    if (booking.request_id) {
+      const requestRow = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(booking.request_id);
+      if (requestRow && requestRow.status === "accepted") {
+        const nextStatus = Date.parse(requestRow.departure_at) > Date.now() ? "open" : "expired";
+        db.prepare("UPDATE trip_requests SET status = ?, updated_at = ? WHERE request_id = ?").run(
+          nextStatus,
+          stamp,
+          requestRow.request_id,
+        );
+      }
+    }
+    if (booking.offer_id) {
+      db.prepare(
+        "UPDATE request_offers SET status = 'withdrawn', updated_at = ? WHERE offer_id = ? AND status = 'accepted'",
+      ).run(stamp, booking.offer_id);
+    }
+  }
+
+  function releaseRideRequestState(rideId, stamp) {
+    const pendingOffers = db
+      .prepare("SELECT offer_id FROM request_offers WHERE ride_id = ? AND status = 'pending'")
+      .all(rideId);
+    for (const offer of pendingOffers) {
+      db.prepare("UPDATE request_offers SET status = 'declined', updated_at = ? WHERE offer_id = ?").run(
+        stamp,
+        offer.offer_id,
+      );
+    }
+    const acceptedOffers = db
+      .prepare("SELECT * FROM request_offers WHERE ride_id = ? AND status = 'accepted'")
+      .all(rideId);
+    for (const offer of acceptedOffers) {
+      db.prepare("UPDATE request_offers SET status = 'withdrawn', updated_at = ? WHERE offer_id = ?").run(
+        stamp,
+        offer.offer_id,
+      );
+      const requestRow = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(offer.request_id);
+      if (requestRow && requestRow.status === "accepted") {
+        const nextStatus = Date.parse(requestRow.departure_at) > Date.now() ? "open" : "expired";
+        db.prepare("UPDATE trip_requests SET status = ?, updated_at = ? WHERE request_id = ?").run(
+          nextStatus,
+          stamp,
+          requestRow.request_id,
+        );
+      }
+    }
+    const linkedRequests = db
+      .prepare(
+        `SELECT DISTINCT tr.request_id, tr.departure_at FROM trip_requests tr
+         JOIN bookings b ON b.request_id = tr.request_id
+         WHERE b.ride_id = ? AND tr.status = 'accepted'`,
+      )
+      .all(rideId);
+    for (const requestRow of linkedRequests) {
+      const nextStatus = Date.parse(requestRow.departure_at) > Date.now() ? "open" : "expired";
+      db.prepare("UPDATE trip_requests SET status = ?, updated_at = ? WHERE request_id = ?").run(
+        nextStatus,
+        stamp,
+        requestRow.request_id,
+      );
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // Health
@@ -270,6 +530,150 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
   });
 
   // ---------------------------------------------------------------------------
+  // Route library (official, public and private driver routes)
+  // ---------------------------------------------------------------------------
+  route(
+    "POST",
+    "/api/routes",
+    async ({ body, userRow, baseUrl }) => {
+      const me = getUserRow(userRow.user_id);
+      if (!canPublishRide(userToDomain(me, baseUrl))) {
+        throw forbidden(
+          "A tua conta precisa de verificação de motorista aprovada para criar rotas.",
+          "driver_not_verified",
+        );
+      }
+      const record = await routeRecordFromBody(me.user_id, body, { kind: "driver" });
+      insertRouteRow(record);
+      const stored = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(record.route_id);
+      return { route_id: record.route_id, route: routeFromRow(stored) };
+    },
+    { auth: true, complete: true, status: 201 },
+  );
+
+  route(
+    "GET",
+    "/api/routes",
+    ({ userRow }) => {
+      const rows = db.prepare("SELECT * FROM routes ORDER BY created_at DESC").all();
+      const visible = rows.filter(
+        (row) =>
+          row.driver_id === userRow.user_id ||
+          (row.active && (row.kind === "official" || row.visibility === "public")),
+      );
+      return { routes: visible.map(routeFromRow) };
+    },
+    { auth: true, complete: true },
+  );
+
+  route(
+    "PATCH",
+    "/api/routes/:routeId",
+    ({ params, body, userRow }) => {
+      const me = getUserRow(userRow.user_id);
+      const row = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(params.routeId);
+      if (!row) throw notFound("Rota não encontrada.", "route_not_found");
+      const isAdmin = Boolean(me.is_admin);
+      if (!isAdmin && row.driver_id !== me.user_id) {
+        throw forbidden("Só o dono da rota pode alterá-la.", "route_forbidden");
+      }
+      if (row.kind === "official" && !isAdmin) {
+        throw forbidden("As rotas oficiais só podem ser alteradas por administradores.", "official_route_admin_only");
+      }
+      const updates = [];
+      const values = [];
+      if (body.visibility !== undefined) {
+        updates.push("visibility = ?");
+        values.push(parseVisibility(body.visibility, row.visibility));
+      }
+      if (body.route_visibility !== undefined && body.visibility === undefined) {
+        updates.push("visibility = ?");
+        values.push(parseVisibility(body.route_visibility, row.visibility));
+      }
+      if (body.max_detour_min !== undefined) {
+        updates.push("max_detour_min = ?");
+        values.push(parseDetourMinutes(body.max_detour_min, row.max_detour_min));
+      }
+      if (body.active !== undefined) {
+        if (typeof body.active !== "boolean") {
+          throw unprocessable("O estado ativo da rota tem de ser verdadeiro ou falso.", "invalid_active");
+        }
+        updates.push("active = ?");
+        values.push(body.active ? 1 : 0);
+      }
+      if (updates.length > 0) {
+        updates.push("updated_at = ?");
+        values.push(nowIso(), row.route_id);
+        db.prepare(`UPDATE routes SET ${updates.join(", ")} WHERE route_id = ?`).run(...values);
+      }
+      const stored = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(row.route_id);
+      return { route_id: row.route_id, route: routeFromRow(stored) };
+    },
+    { auth: true, complete: true },
+  );
+
+  route(
+    "GET",
+    "/api/admin/routes",
+    () => {
+      const rows = db.prepare("SELECT * FROM routes ORDER BY created_at DESC").all();
+      return { routes: rows.map(routeFromRow) };
+    },
+    { auth: true, admin: true },
+  );
+
+  route(
+    "POST",
+    "/api/admin/routes/official",
+    async ({ body, userRow }) => {
+      const me = getUserRow(userRow.user_id);
+      const record = await routeRecordFromBody(me.user_id, body, {
+        kind: "official",
+        forcedVisibility: "public",
+      });
+      record.kind = "official";
+      record.visibility = "public";
+      insertRouteRow(record);
+      const stored = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(record.route_id);
+      return { route_id: record.route_id, route: routeFromRow(stored) };
+    },
+    { auth: true, admin: true, status: 201 },
+  );
+
+  route(
+    "POST",
+    "/api/admin/routes/:routeId/promote",
+    ({ params }) => {
+      const row = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(params.routeId);
+      if (!row) throw notFound("Rota não encontrada.", "route_not_found");
+      db.prepare(
+        "UPDATE routes SET kind = 'official', visibility = 'public', active = 1, updated_at = ? WHERE route_id = ?",
+      ).run(nowIso(), row.route_id);
+      const stored = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(row.route_id);
+      return { route_id: row.route_id, route: routeFromRow(stored) };
+    },
+    { auth: true, admin: true },
+  );
+
+  route(
+    "POST",
+    "/api/admin/routes/:routeId/demote",
+    ({ params, body }) => {
+      const row = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(params.routeId);
+      if (!row) throw notFound("Rota não encontrada.", "route_not_found");
+      const visibility = body.visibility === undefined ? "private" : parseVisibility(body.visibility, "private");
+      db.prepare("UPDATE routes SET kind = 'driver', visibility = ?, updated_at = ? WHERE route_id = ?").run(
+        visibility,
+        nowIso(),
+        row.route_id,
+      );
+      const stored = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(row.route_id);
+      return { route_id: row.route_id, route: routeFromRow(stored) };
+    },
+    { auth: true, admin: true },
+  );
+
+  // ---------------------------------------------------------------------------
   // Rides
   // ---------------------------------------------------------------------------
   route(
@@ -284,23 +688,6 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
       const vehicleRow = getVehicleRow(db, me.user_id);
       if (!vehicleRow) {
         throw unprocessable("Regista primeiro o teu veículo na verificação de motorista.", "vehicle_required");
-      }
-
-      const originName = cleanText(body.origin_name);
-      const destinationName = cleanText(body.destination_name);
-      const stopName = cleanText(body.stop_name);
-      if (!originName || !destinationName) throw unprocessable("Indica a origem e o destino da rota.", "invalid_places");
-      if ([originName, destinationName, stopName].some((name) => name.length > 80)) {
-        throw unprocessable("Os nomes dos locais não podem ter mais de 80 caracteres.", "invalid_places");
-      }
-      if (normalizeText(originName) === normalizeText(destinationName)) {
-        throw unprocessable("A origem e o destino têm de ser diferentes.", "invalid_places");
-      }
-      if (
-        stopName &&
-        (normalizeText(stopName) === normalizeText(originName) || normalizeText(stopName) === normalizeText(destinationName))
-      ) {
-        throw unprocessable("A paragem tem de ser diferente da origem e do destino.", "invalid_places");
       }
 
       const seats = Number(body.seats);
@@ -327,38 +714,54 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
           ? body.notes.trim().slice(0, 280)
           : "Combina a subida pelo chat privado da reserva.";
 
-      const origin = await geo.geocode(originName);
-      const destination = await geo.geocode(destinationName);
-      const stopLocation = stopName ? await geo.geocode(stopName) : null;
-      const stops = stopLocation ? [{ ...stopLocation, order: 1 }] : [];
-      const osrm = await geo.route([origin, ...stops, destination]);
-
       const stamp = nowIso();
-      const routeId = id(ID_PREFIXES.route);
-      const routeObject = {
-        route_id: routeId,
-        driver_id: me.user_id,
-        version: 1,
-        origin,
-        destination,
-        stops,
-        distance_km: osrm.distance_km,
-        duration_min: osrm.duration_min,
-        max_detour_min: MAX_DETOUR_MIN,
-        polyline: osrm.polyline,
-        is_recurring: recurring,
-        weekdays: recurring ? ["mon", "tue", "wed", "thu", "fri"] : [],
-        departure_time: timeLabel,
-        return_time: null,
-        created_at: stamp,
-        updated_at: stamp,
-      };
-      const routeIssues = validateModel("route", routeObject);
-      if (routeIssues.length > 0) {
-        throw unprocessable(
-          `Não foi possível validar a rota: ${routeIssues.map((i) => `${i.path} ${i.message}`).join("; ")}`,
-          "invalid_route",
-        );
+      const existingRouteId = cleanText(body.route_id);
+      let routeObject = null;
+      let routeId = null;
+
+      if (existingRouteId) {
+        const routeRow = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(existingRouteId);
+        if (!routeRow) throw notFound("Rota não encontrada.", "route_not_found");
+        const canUse =
+          routeRow.driver_id === me.user_id ||
+          routeRow.visibility === "public" ||
+          routeRow.kind === "official";
+        if (!canUse) throw forbidden("Não tens acesso a esta rota.", "route_forbidden");
+        if (!routeRow.active) throw conflict("Esta rota já não está ativa.", "route_inactive");
+        const baseRoute = routeFromRow(routeRow);
+        const requestedMax = parseDetourMinutes(body.max_detour_min, baseRoute.max_detour_min);
+        if (requestedMax !== baseRoute.max_detour_min) {
+          const cloneId = id(ID_PREFIXES.route);
+          const weekdays = parseWeekdays(body.weekdays, recurring);
+          routeObject = {
+            ...baseRoute,
+            route_id: cloneId,
+            driver_id: me.user_id,
+            version: 1,
+            max_detour_min: requestedMax,
+            kind: "driver",
+            visibility: "private",
+            is_recurring: recurring,
+            weekdays,
+            departure_time: timeLabel,
+            return_time: null,
+            created_at: stamp,
+            updated_at: stamp,
+          };
+          const issues = validateModel("route", routeObject);
+          if (issues.length > 0) {
+            throw unprocessable(
+              `Não foi possível validar a rota: ${issues.map((issue) => `${issue.path} ${issue.message}`).join("; ")}`,
+              "invalid_route",
+            );
+          }
+          routeId = cloneId;
+        } else {
+          routeId = baseRoute.route_id;
+        }
+      } else {
+        routeObject = await routeRecordFromBody(me.user_id, body, { kind: "driver" });
+        routeId = routeObject.route_id;
       }
 
       const rideId = id(ID_PREFIXES.ride);
@@ -393,29 +796,7 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
       }
 
       inTransaction(db, () => {
-        db.prepare(
-          `INSERT INTO routes (route_id, driver_id, version, origin_json, destination_json, stops_json, distance_km,
-             duration_min, max_detour_min, polyline, is_recurring, weekdays_json, departure_time, return_time,
-             created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          routeId,
-          me.user_id,
-          1,
-          JSON.stringify(origin),
-          JSON.stringify(destination),
-          JSON.stringify(stops),
-          osrm.distance_km,
-          osrm.duration_min,
-          MAX_DETOUR_MIN,
-          osrm.polyline,
-          recurring ? 1 : 0,
-          JSON.stringify(routeObject.weekdays),
-          timeLabel,
-          null,
-          stamp,
-          stamp,
-        );
+        if (routeObject) insertRouteRow(routeObject);
         db.prepare(
           `INSERT INTO rides (ride_id, route_id, route_version, driver_id, vehicle_id, departure_at, seats_total,
              price_full_route_kz, allows_luggage, allows_pets, women_only, status, completed_at, notes, created_at, updated_at)
@@ -428,15 +809,15 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
           departureAt,
           seats,
           price,
-          routeObject.allows_luggage ? 1 : 0,
-          routeObject.women_only ? 1 : 0,
+          rideObject.allows_luggage ? 1 : 0,
+          rideObject.women_only ? 1 : 0,
           notesText,
           stamp,
           stamp,
         );
       });
 
-      return { ride_id: rideId };
+      return { ride_id: rideId, route_id: routeId };
     },
     { auth: true, complete: true, status: 201 },
   );
@@ -636,6 +1017,7 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
              VALUES (?, ?, ?, 'passenger', 'system', 'Reserva cancelada.', ?, NULL)`,
           ).run(id(ID_PREFIXES.message), thread.thread_id, userRow.user_id, stamp);
         }
+        reopenRequestAfterBookingCancel(booking, stamp);
         if (ride.status === "active" || ride.status === "full") {
           const occupied = db
             .prepare("SELECT COALESCE(SUM(seats_booked), 0) AS total FROM bookings WHERE ride_id = ? AND status = 'confirmed'")
@@ -680,6 +1062,7 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
              VALUES (?, ?, ?, 'driver', 'system', 'Boleia cancelada pelo motorista.', ?, NULL)`,
           ).run(id(ID_PREFIXES.message), thread.thread_id, ride.driver_id, stamp);
         }
+        releaseRideRequestState(ride.ride_id, stamp);
       });
       return { ok: true };
     },
@@ -735,6 +1118,743 @@ export function createApp({ db, geo, sms, email = { async sendOtp(to, code) { co
       return { ok: true };
     },
     { auth: true },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Passenger trip requests, matching and driver offers
+  // ---------------------------------------------------------------------------
+  route(
+    "POST",
+    "/api/requests",
+    async ({ body, userRow, baseUrl }) => {
+      const me = getUserRow(userRow.user_id);
+      if (!canBookRide(userToDomain(me, baseUrl))) {
+        throw forbidden(
+          "A tua conta precisa de verificação de passageiro aprovada para publicar pedidos.",
+          "passenger_not_verified",
+        );
+      }
+      const originName = cleanText(body.origin_name);
+      const destinationName = cleanText(body.destination_name);
+      const exactPickupName = cleanText(body.exact_pickup_name);
+      if (!originName || !destinationName) {
+        throw unprocessable("Indica a zona aproximada de origem e o destino do pedido.", "invalid_places");
+      }
+      if ([originName, destinationName, exactPickupName].some((name) => name.length > 80)) {
+        throw unprocessable("Os nomes dos locais não podem ter mais de 80 caracteres.", "invalid_places");
+      }
+      if (normalizeText(originName) === normalizeText(destinationName)) {
+        throw unprocessable("A origem e o destino têm de ser diferentes.", "invalid_places");
+      }
+
+      const seats = Number(body.seats ?? 1);
+      if (!Number.isInteger(seats) || seats < 1 || seats > 8) {
+        throw unprocessable("O pedido pode ser para entre 1 e 8 lugares.", "invalid_seats");
+      }
+      const price = Number(body.offered_price_kz ?? body.price_kz);
+      if (!Number.isInteger(price) || price < MIN_RIDE_PRICE_KZ) {
+        throw unprocessable(
+          `O valor oferecido tem de ser um número inteiro igual ou superior a ${MIN_RIDE_PRICE_KZ} Kz.`,
+          "invalid_price",
+        );
+      }
+      if (price % PRICE_ROUNDING_STEP_KZ !== 0) {
+        throw unprocessable(
+          `O valor oferecido tem de ser um múltiplo de ${PRICE_ROUNDING_STEP_KZ} Kz.`,
+          "invalid_price",
+        );
+      }
+      const maxDetourMin = parseDetourMinutes(body.max_detour_min, DEFAULT_MAX_DETOUR_MIN);
+      const departureAt = buildDepartureIso(String(body.date ?? ""), String(body.time ?? ""));
+      if (!departureAt) throw unprocessable("Data ou hora inválida. Usa DD/MM/AAAA e HH:MM.", "invalid_departure");
+      if (Date.parse(departureAt) <= Date.now()) {
+        throw unprocessable("A hora de partida tem de estar no futuro.", "invalid_departure");
+      }
+      const notes = typeof body.notes === "string" ? body.notes.trim().slice(0, 280) : "";
+
+      const origin = await geo.geocode(originName);
+      const destination = await geo.geocode(destinationName);
+      const exactPickup = exactPickupName ? await geo.geocode(exactPickupName) : null;
+      const stamp = nowIso();
+      const requestId = id(ID_PREFIXES.request);
+      const requestObject = {
+        request_id: requestId,
+        passenger_id: me.user_id,
+        origin,
+        exact_pickup: exactPickup,
+        destination,
+        departure_at: departureAt,
+        seats,
+        offered_price_kz: price,
+        max_detour_min: maxDetourMin,
+        status: "open",
+        notes,
+        created_at: stamp,
+        updated_at: stamp,
+      };
+      const issues = validateModel("trip_request", requestObject);
+      if (issues.length > 0) {
+        throw unprocessable(
+          `Não foi possível validar o pedido: ${issues.map((issue) => `${issue.path} ${issue.message}`).join("; ")}`,
+          "invalid_request",
+        );
+      }
+      db.prepare(
+        `INSERT INTO trip_requests (request_id, passenger_id, origin_name, origin_lat, origin_lng,
+           exact_pickup_name, exact_pickup_lat, exact_pickup_lng, destination_name, destination_lat, destination_lng,
+           departure_at, seats, offered_price_kz, max_detour_min, status, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+      ).run(
+        requestId,
+        me.user_id,
+        origin.name,
+        origin.lat,
+        origin.lng,
+        exactPickup?.name ?? null,
+        exactPickup?.lat ?? null,
+        exactPickup?.lng ?? null,
+        destination.name,
+        destination.lat,
+        destination.lng,
+        departureAt,
+        seats,
+        price,
+        maxDetourMin,
+        notes,
+        stamp,
+        stamp,
+      );
+      const stored = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(requestId);
+      return { request_id: requestId, request: requestWithProfile(stored, true, baseUrl) };
+    },
+    { auth: true, complete: true, status: 201 },
+  );
+
+  route(
+    "GET",
+    "/api/requests",
+    ({ userRow, baseUrl }) => {
+      const me = getUserRow(userRow.user_id);
+      const canDrive = canPublishRide(userToDomain(me, baseUrl));
+      const rows = db
+        .prepare(
+          `SELECT DISTINCT tr.* FROM trip_requests tr
+           WHERE tr.passenger_id = ?
+              OR tr.status = 'open'
+              OR tr.request_id IN (SELECT request_id FROM request_offers WHERE driver_id = ?)
+           ORDER BY tr.departure_at ASC`,
+        )
+        .all(me.user_id, me.user_id);
+      const acceptedOfferByRequest = new Map();
+      for (const row of db
+        .prepare("SELECT * FROM request_offers WHERE status = 'accepted' ORDER BY updated_at DESC")
+        .all()) {
+        if (!acceptedOfferByRequest.has(row.request_id)) acceptedOfferByRequest.set(row.request_id, row);
+      }
+      const requests = [];
+      for (const row of rows) {
+        const isOwner = row.passenger_id === me.user_id;
+        const acceptedDriverId = acceptedOfferByRequest.get(row.request_id)?.driver_id;
+        const isAcceptedDriver = acceptedDriverId === me.user_id;
+        if (!isOwner && !isAcceptedDriver) {
+          if (row.status !== "open") continue;
+          if (!canDrive) continue;
+        }
+        requests.push(requestWithProfile(row, isOwner || isAcceptedDriver, baseUrl));
+      }
+      return { requests };
+    },
+    { auth: true, complete: true },
+  );
+
+  route(
+    "GET",
+    "/api/requests/matches",
+    async ({ userRow, baseUrl }) => {
+      const me = getUserRow(userRow.user_id);
+      if (!canPublishRide(userToDomain(me, baseUrl))) {
+        throw forbidden(
+          "A tua conta precisa de verificação de motorista aprovada para ver compatibilidades.",
+          "driver_not_verified",
+        );
+      }
+      const now = Date.now();
+      const rideRows = db
+        .prepare(
+          `SELECT r.*,
+             COALESCE((SELECT SUM(b.seats_booked) FROM bookings b
+                       WHERE b.ride_id = r.ride_id AND b.status = 'confirmed'), 0) AS occupied
+           FROM rides r
+           WHERE r.driver_id = ? AND r.status IN ('active', 'full')
+           ORDER BY r.departure_at ASC`,
+        )
+        .all(me.user_id);
+      const activeRides = [];
+      for (const ride of rideRows) {
+        if (Date.parse(ride.departure_at) <= now) continue;
+        const available = ride.seats_total - Number(ride.occupied ?? 0);
+        if (available < 1) continue;
+        const routeRow = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(ride.route_id);
+        if (!routeRow) continue;
+        activeRides.push({ ride, route: routeFromRow(routeRow), available });
+      }
+      if (activeRides.length === 0) return { matches: [] };
+
+      const requestRows = db
+        .prepare("SELECT * FROM trip_requests WHERE status = 'open' AND passenger_id <> ? ORDER BY departure_at ASC")
+        .all(me.user_id)
+        .filter((row) => Date.parse(row.departure_at) > now);
+
+      const matches = [];
+      for (const { ride, route, available } of activeRides) {
+        for (const requestRow of requestRows) {
+          if (available < requestRow.seats) continue;
+          const request = requestFromRow(requestRow);
+          const maxDetour = effectiveMaxDetour(route.max_detour_min, request.max_detour_min);
+          try {
+            const detour = await computeDetour(geo, route, request.origin, request.destination, maxDetour);
+            matches.push({
+              request_id: requestRow.request_id,
+              ride_id: ride.ride_id,
+              route_id: ride.route_id,
+              departure_at: ride.departure_at,
+              detour_min: detour.detour_min,
+              detour_km: detour.detour_km,
+              max_detour_min: maxDetour,
+              compatible: detour.compatible,
+              reason: detour.reason,
+            });
+          } catch (error) {
+            logger.error("[api] falha ao calcular compatibilidade:", error);
+            matches.push({
+              request_id: requestRow.request_id,
+              ride_id: ride.ride_id,
+              route_id: ride.route_id,
+              departure_at: ride.departure_at,
+              detour_min: 0,
+              detour_km: 0,
+              max_detour_min: maxDetour,
+              compatible: false,
+              reason: "routing_error",
+            });
+          }
+        }
+      }
+      matches.sort(
+        (a, b) =>
+          Number(b.compatible) - Number(a.compatible) ||
+          a.detour_min - b.detour_min ||
+          a.detour_km - b.detour_km ||
+          Date.parse(a.departure_at) - Date.parse(b.departure_at),
+      );
+      return { matches };
+    },
+    { auth: true, complete: true },
+  );
+
+  route(
+    "PATCH",
+    "/api/requests/:requestId/pickup",
+    async ({ params, body, userRow, baseUrl }) => {
+      const row = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(params.requestId);
+      if (!row) throw notFound("Pedido não encontrado.", "request_not_found");
+      if (row.passenger_id !== userRow.user_id) {
+        throw forbidden("Só o passageiro pode confirmar o ponto de recolha deste pedido.", "request_forbidden");
+      }
+      if (row.status !== "open") throw conflict("Este pedido já não está aberto.", "request_not_open");
+      const exactName = cleanText(body.exact_pickup_name ?? body.pickup_name);
+      if (!exactName) throw unprocessable("Indica o ponto exato de recolha.", "invalid_pickup");
+      if (exactName.length > 80) {
+        throw unprocessable("O nome do ponto de recolha não pode ter mais de 80 caracteres.", "invalid_pickup");
+      }
+      const exactPickup = await geo.geocode(exactName);
+      const stamp = nowIso();
+      db.prepare(
+        `UPDATE trip_requests
+         SET exact_pickup_name = ?, exact_pickup_lat = ?, exact_pickup_lng = ?, updated_at = ?
+         WHERE request_id = ?`,
+      ).run(exactPickup.name, exactPickup.lat, exactPickup.lng, stamp, row.request_id);
+      const stored = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(row.request_id);
+      return { request: requestWithProfile(stored, true, baseUrl) };
+    },
+    { auth: true, complete: true },
+  );
+
+  route(
+    "POST",
+    "/api/requests/:requestId/cancel",
+    ({ params, userRow }) => {
+      const row = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(params.requestId);
+      if (!row) throw notFound("Pedido não encontrado.", "request_not_found");
+      if (row.passenger_id !== userRow.user_id) {
+        throw forbidden("Só o passageiro pode cancelar este pedido.", "request_forbidden");
+      }
+      if (row.status !== "open") throw conflict("Este pedido já não pode ser cancelado.", "request_not_cancellable");
+      const stamp = nowIso();
+      inTransaction(db, () => {
+        db.prepare("UPDATE trip_requests SET status = 'cancelled', updated_at = ? WHERE request_id = ?").run(
+          stamp,
+          row.request_id,
+        );
+        db.prepare(
+          `UPDATE request_offers SET status = 'declined', updated_at = ?
+           WHERE request_id = ? AND status = 'pending'`,
+        ).run(stamp, row.request_id);
+      });
+      return { ok: true };
+    },
+    { auth: true },
+  );
+
+  route(
+    "POST",
+    "/api/requests/:requestId/offers",
+    async ({ params, body, userRow, baseUrl }) => {
+      const me = getUserRow(userRow.user_id);
+      if (!canPublishRide(userToDomain(me, baseUrl))) {
+        throw forbidden(
+          "A tua conta precisa de verificação de motorista aprovada para responder a pedidos.",
+          "driver_not_verified",
+        );
+      }
+      const requestRow = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(params.requestId);
+      if (!requestRow) throw notFound("Pedido não encontrado.", "request_not_found");
+      if (requestRow.passenger_id === me.user_id) {
+        throw conflict("Não podes responder ao teu próprio pedido.", "own_request");
+      }
+      if (requestRow.status !== "open") throw conflict("Este pedido já não está aberto.", "request_not_open");
+      if (Date.parse(requestRow.departure_at) <= Date.now()) {
+        throw conflict("Este pedido já passou da hora de partida.", "request_departed");
+      }
+
+      const rideId = cleanText(body.ride_id);
+      if (!rideId) throw unprocessable("Escolhe a boleia que vais usar para este pedido.", "ride_required");
+      const ride = db.prepare("SELECT * FROM rides WHERE ride_id = ?").get(rideId);
+      if (!ride) throw notFound("Boleia não encontrada.", "ride_not_found");
+      if (ride.driver_id !== me.user_id) {
+        throw forbidden("Só podes oferecer boleias publicadas por ti.", "ride_forbidden");
+      }
+      if (ride.status !== "active" && ride.status !== "full") {
+        throw conflict("Esta boleia já não está disponível.", "ride_unavailable");
+      }
+      if (Date.parse(ride.departure_at) <= Date.now()) {
+        throw conflict("Esta boleia já partiu.", "ride_departed");
+      }
+      const occupied = db
+        .prepare("SELECT seats_booked FROM bookings WHERE ride_id = ? AND status = 'confirmed'")
+        .all(ride.ride_id)
+        .reduce((sum, item) => sum + item.seats_booked, 0);
+      if (ride.seats_total - occupied < requestRow.seats) {
+        throw conflict("A boleia não tem lugares suficientes para este pedido.", "not_enough_seats");
+      }
+
+      const price =
+        body.price_kz === undefined || body.price_kz === null || body.price_kz === ""
+          ? Number(requestRow.offered_price_kz)
+          : Number(body.price_kz);
+      if (!Number.isInteger(price) || price < MIN_RIDE_PRICE_KZ) {
+        throw unprocessable(
+          `O valor da oferta tem de ser um número inteiro igual ou superior a ${MIN_RIDE_PRICE_KZ} Kz.`,
+          "invalid_price",
+        );
+      }
+      if (price % PRICE_ROUNDING_STEP_KZ !== 0) {
+        throw unprocessable(`O valor da oferta tem de ser um múltiplo de ${PRICE_ROUNDING_STEP_KZ} Kz.`, "invalid_price");
+      }
+
+      const pickupName = cleanText(body.pickup_name ?? body.pickup_zone);
+      if (pickupName.length > 80) {
+        throw unprocessable("O nome do ponto de recolha não pode ter mais de 80 caracteres.", "invalid_pickup");
+      }
+      const pickup = pickupName
+        ? await geo.geocode(pickupName)
+        : { name: requestRow.origin_name, lat: requestRow.origin_lat, lng: requestRow.origin_lng };
+      const dropoff = {
+        name: requestRow.destination_name,
+        lat: requestRow.destination_lat,
+        lng: requestRow.destination_lng,
+      };
+      const routeRow = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(ride.route_id);
+      if (!routeRow) throw notFound("Rota da boleia não encontrada.", "route_not_found");
+      const route = routeFromRow(routeRow);
+      const maxDetour = effectiveMaxDetour(route.max_detour_min, requestRow.max_detour_min);
+      const detour = await computeDetour(geo, route, pickup, dropoff, maxDetour);
+      if (!detour.compatible) {
+        if (detour.reason === "order") {
+          throw unprocessable("O ponto de recolha e o destino não seguem a ordem da rota desta boleia.", "route_order");
+        }
+        throw unprocessable(
+          `O desvio adicional (${detour.detour_min} min e ${detour.detour_km} km) excede o limite permitido (${maxDetour} min e ${MAX_DETOUR_KM} km).`,
+          "detour_exceeded",
+        );
+      }
+
+      const stamp = nowIso();
+      const offerId = id(ID_PREFIXES.offer);
+      return inTransaction(db, () => {
+        const freshRequest = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(requestRow.request_id);
+        if (!freshRequest || freshRequest.status !== "open") {
+          throw conflict("Este pedido já não está aberto.", "request_not_open");
+        }
+        const freshRide = db.prepare("SELECT * FROM rides WHERE ride_id = ?").get(ride.ride_id);
+        if (!freshRide || (freshRide.status !== "active" && freshRide.status !== "full")) {
+          throw conflict("Esta boleia já não está disponível.", "ride_unavailable");
+        }
+        const freshOccupied = db
+          .prepare("SELECT seats_booked FROM bookings WHERE ride_id = ? AND status = 'confirmed'")
+          .all(freshRide.ride_id)
+          .reduce((sum, item) => sum + item.seats_booked, 0);
+        if (freshRide.seats_total - freshOccupied < freshRequest.seats) {
+          throw conflict("A boleia não tem lugares suficientes para este pedido.", "not_enough_seats");
+        }
+        db.prepare(
+          `UPDATE request_offers SET status = 'withdrawn', updated_at = ?
+           WHERE request_id = ? AND driver_id = ? AND status = 'pending'`,
+        ).run(stamp, freshRequest.request_id, me.user_id);
+        const offerObject = {
+          offer_id: offerId,
+          request_id: freshRequest.request_id,
+          driver_id: me.user_id,
+          ride_id: freshRide.ride_id,
+          price_kz: price,
+          pickup,
+          detour_min: detour.detour_min,
+          detour_km: detour.detour_km,
+          route_duration_min: detour.route_duration_min,
+          route_distance_km: detour.route_distance_km,
+          status: "pending",
+          created_at: stamp,
+          updated_at: stamp,
+        };
+        const issues = validateModel("request_offer", offerObject);
+        if (issues.length > 0) {
+          throw unprocessable(
+            `Não foi possível validar a oferta: ${issues.map((issue) => `${issue.path} ${issue.message}`).join("; ")}`,
+            "invalid_offer",
+          );
+        }
+        db.prepare(
+          `INSERT INTO request_offers (offer_id, request_id, driver_id, ride_id, price_kz,
+             pickup_name, pickup_lat, pickup_lng, detour_min, detour_km, route_duration_min,
+             route_distance_km, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        ).run(
+          offerId,
+          offerObject.request_id,
+          offerObject.driver_id,
+          offerObject.ride_id,
+          offerObject.price_kz,
+          pickup.name,
+          pickup.lat,
+          pickup.lng,
+          offerObject.detour_min,
+          offerObject.detour_km,
+          offerObject.route_duration_min,
+          offerObject.route_distance_km,
+          stamp,
+          stamp,
+        );
+        const stored = db.prepare("SELECT * FROM request_offers WHERE offer_id = ?").get(offerId);
+        const offer = offerFromRow(stored);
+        offer.driver_public = publicProfileFromRow(me, baseUrl);
+        return { offer_id: offerId, offer };
+      });
+    },
+    { auth: true, complete: true, status: 201 },
+  );
+
+  route(
+    "POST",
+    "/api/offers/:offerId/decline",
+    ({ params, userRow }) => {
+      const offer = db.prepare("SELECT * FROM request_offers WHERE offer_id = ?").get(params.offerId);
+      if (!offer) throw notFound("Oferta não encontrada.", "offer_not_found");
+      const requestRow = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(offer.request_id);
+      if (!requestRow) throw notFound("Pedido não encontrado.", "request_not_found");
+      if (requestRow.passenger_id !== userRow.user_id) {
+        throw forbidden("Só o passageiro deste pedido pode recusar ofertas.", "offer_forbidden");
+      }
+      if (offer.status !== "pending") throw conflict("Esta oferta já não está pendente.", "offer_not_pending");
+      db.prepare("UPDATE request_offers SET status = 'declined', updated_at = ? WHERE offer_id = ?").run(
+        nowIso(),
+        offer.offer_id,
+      );
+      return { ok: true };
+    },
+    { auth: true },
+  );
+
+  route(
+    "POST",
+    "/api/offers/:offerId/withdraw",
+    ({ params, userRow }) => {
+      const offer = db.prepare("SELECT * FROM request_offers WHERE offer_id = ?").get(params.offerId);
+      if (!offer) throw notFound("Oferta não encontrada.", "offer_not_found");
+      if (offer.driver_id !== userRow.user_id) {
+        throw forbidden("Só o motorista que fez a oferta pode retirá-la.", "offer_forbidden");
+      }
+      if (offer.status !== "pending") throw conflict("Esta oferta já não está pendente.", "offer_not_pending");
+      db.prepare("UPDATE request_offers SET status = 'withdrawn', updated_at = ? WHERE offer_id = ?").run(
+        nowIso(),
+        offer.offer_id,
+      );
+      return { ok: true };
+    },
+    { auth: true },
+  );
+
+  route(
+    "POST",
+    "/api/offers/:offerId/accept",
+    async ({ params, body, userRow, baseUrl }) => {
+      const me = getUserRow(userRow.user_id);
+      const method = String(body.payment_method ?? "");
+      if (!["cash", "transfer"].includes(method)) {
+        throw unprocessable(
+          "Escolhe a forma de pagamento: dinheiro ao motorista ou transferência bancária.",
+          "invalid_payment_method",
+        );
+      }
+      const offer = db.prepare("SELECT * FROM request_offers WHERE offer_id = ?").get(params.offerId);
+      if (!offer) throw notFound("Oferta não encontrada.", "offer_not_found");
+      const requestRow = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(offer.request_id);
+      if (!requestRow) throw notFound("Pedido não encontrado.", "request_not_found");
+      if (requestRow.passenger_id !== me.user_id) {
+        throw forbidden("Só o passageiro deste pedido pode aceitar ofertas.", "offer_forbidden");
+      }
+      if (offer.status !== "pending") throw conflict("Esta oferta já não está pendente.", "offer_not_pending");
+      if (requestRow.status !== "open") throw conflict("Este pedido já não está aberto.", "request_not_open");
+
+      const requestExact =
+        requestRow.exact_pickup_name &&
+        Number.isFinite(requestRow.exact_pickup_lat) &&
+        Number.isFinite(requestRow.exact_pickup_lng)
+          ? { name: requestRow.exact_pickup_name, lat: requestRow.exact_pickup_lat, lng: requestRow.exact_pickup_lng }
+          : null;
+      const exactInput = cleanText(body.exact_pickup_name ?? body.pickup_name);
+      let exactPickup = requestExact;
+      if (exactInput) {
+        if (exactInput.length > 80) {
+          throw unprocessable("O nome do ponto de recolha não pode ter mais de 80 caracteres.", "invalid_pickup");
+        }
+        exactPickup = await geo.geocode(exactInput);
+      }
+      if (!exactPickup) {
+        throw unprocessable(
+          "Confirma o ponto exato de recolha antes de aceitar a oferta.",
+          "exact_pickup_required",
+        );
+      }
+
+      const ride = db.prepare("SELECT * FROM rides WHERE ride_id = ?").get(offer.ride_id);
+      if (!ride) throw notFound("Boleia não encontrada.", "ride_not_found");
+      if (ride.driver_id !== offer.driver_id) {
+        throw conflict("A oferta não corresponde a esta boleia.", "offer_invalid");
+      }
+      if (ride.status !== "active" && ride.status !== "full") {
+        throw conflict("Esta boleia já não está disponível.", "ride_unavailable");
+      }
+      if (Date.parse(ride.departure_at) <= Date.now()) {
+        throw conflict("Esta boleia já partiu.", "ride_departed");
+      }
+      const routeRow = db.prepare("SELECT * FROM routes WHERE route_id = ?").get(ride.route_id);
+      if (!routeRow) throw notFound("Rota da boleia não encontrada.", "route_not_found");
+      const route = routeFromRow(routeRow);
+      const dropoff = {
+        name: requestRow.destination_name,
+        lat: requestRow.destination_lat,
+        lng: requestRow.destination_lng,
+      };
+      const maxDetour = effectiveMaxDetour(route.max_detour_min, requestRow.max_detour_min);
+      const detour = await computeDetour(geo, route, exactPickup, dropoff, maxDetour);
+      if (!detour.compatible) {
+        if (detour.reason === "order") {
+          throw unprocessable(
+            "O ponto exato de recolha e o destino não seguem a ordem da rota desta boleia.",
+            "route_order",
+          );
+        }
+        throw unprocessable(
+          `Com o ponto exato confirmado, o desvio adicional (${detour.detour_min} min e ${detour.detour_km} km) excede o limite permitido (${maxDetour} min e ${MAX_DETOUR_KM} km).`,
+          "detour_exceeded",
+        );
+      }
+      const price = Number(offer.price_kz);
+      if (!Number.isInteger(price) || price < MIN_RIDE_PRICE_KZ || price % PRICE_ROUNDING_STEP_KZ !== 0) {
+        throw unprocessable(
+          `O valor acordado tem de ser um múltiplo de ${PRICE_ROUNDING_STEP_KZ} Kz e pelo menos ${MIN_RIDE_PRICE_KZ} Kz.`,
+          "invalid_price",
+        );
+      }
+      const stamp = nowIso();
+      return inTransaction(db, () => {
+        const freshOffer = db.prepare("SELECT * FROM request_offers WHERE offer_id = ?").get(offer.offer_id);
+        if (!freshOffer || freshOffer.status !== "pending") {
+          throw conflict("Esta oferta já não está pendente.", "offer_not_pending");
+        }
+        const freshRequest = db.prepare("SELECT * FROM trip_requests WHERE request_id = ?").get(offer.request_id);
+        if (!freshRequest || freshRequest.status !== "open") {
+          throw conflict("Este pedido já não está aberto.", "request_not_open");
+        }
+        const freshRide = db.prepare("SELECT * FROM rides WHERE ride_id = ?").get(offer.ride_id);
+        if (!freshRide || (freshRide.status !== "active" && freshRide.status !== "full")) {
+          throw conflict("Esta boleia já não está disponível.", "ride_unavailable");
+        }
+        const occupied = db
+          .prepare("SELECT seats_booked FROM bookings WHERE ride_id = ? AND status = 'confirmed'")
+          .all(freshRide.ride_id)
+          .reduce((sum, item) => sum + item.seats_booked, 0);
+        const available = freshRide.seats_total - occupied;
+        if (available < freshRequest.seats) {
+          throw conflict("A boleia já não tem lugares suficientes para este pedido.", "not_enough_seats");
+        }
+        const duplicate = db
+          .prepare("SELECT 1 FROM bookings WHERE ride_id = ? AND passenger_id = ? AND status = 'confirmed'")
+          .get(freshRide.ride_id, me.user_id);
+        if (duplicate) throw conflict("Já tens uma reserva confirmada nesta boleia.", "duplicate_booking");
+
+        const distanceKm = Math.max(
+          0.1,
+          Number(Number(detour.route_distance_km ?? route.distance_km).toFixed(1)),
+        );
+        const booking = {
+          booking_id: id(ID_PREFIXES.booking),
+          ride_id: freshRide.ride_id,
+          passenger_id: me.user_id,
+          seats_booked: freshRequest.seats,
+          pickup_name: exactPickup.name,
+          pickup_lat: exactPickup.lat,
+          pickup_lng: exactPickup.lng,
+          dropoff_name: dropoff.name,
+          dropoff_lat: dropoff.lat,
+          dropoff_lng: dropoff.lng,
+          distance_km: distanceKm,
+          total_price_kz: price,
+          status: "confirmed",
+          request_id: freshRequest.request_id,
+          offer_id: freshOffer.offer_id,
+          created_at: stamp,
+        };
+        const bookingIssues = validateModel("booking", booking);
+        if (bookingIssues.length > 0) {
+          throw unprocessable(
+            `Não foi possível criar a reserva: ${bookingIssues.map((issue) => `${issue.path} ${issue.message}`).join("; ")}`,
+            "invalid_booking",
+          );
+        }
+        const payment = {
+          payment_id: id(ID_PREFIXES.payment),
+          booking_id: booking.booking_id,
+          payer_id: me.user_id,
+          amount_kz: price,
+          method,
+          status: "pending",
+          paid_at: null,
+        };
+        const paymentIssues = validateModel("payment", payment);
+        if (paymentIssues.length > 0) {
+          throw unprocessable(
+            `Não foi possível registar o pagamento: ${paymentIssues.map((issue) => `${issue.path} ${issue.message}`).join("; ")}`,
+            "invalid_payment",
+          );
+        }
+        const thread = {
+          thread_id: id(ID_PREFIXES.thread),
+          ride_id: freshRide.ride_id,
+          booking_id: booking.booking_id,
+          driver_id: freshRide.driver_id,
+          passenger_id: me.user_id,
+          status: "active",
+          created_at: stamp,
+        };
+        const threadIssues = validateModel("thread", thread);
+        if (threadIssues.length > 0) {
+          throw unprocessable(
+            `Não foi possível abrir a conversa privada: ${threadIssues.map((issue) => `${issue.path} ${issue.message}`).join("; ")}`,
+            "invalid_thread",
+          );
+        }
+        const systemMessage = {
+          message_id: id(ID_PREFIXES.message),
+          thread_id: thread.thread_id,
+          sender_id: freshRide.driver_id,
+          sender_role: "driver",
+          type: "system",
+          body: `Pedido aceite. Ponto de recolha: ${exactPickup.name}.`,
+          sent_at: stamp,
+          read_at: null,
+        };
+        const messageIssues = validateModel("message", systemMessage);
+        if (messageIssues.length > 0) {
+          throw unprocessable(
+            `Não foi possível preparar a conversa privada: ${messageIssues.map((issue) => `${issue.path} ${issue.message}`).join("; ")}`,
+            "invalid_message",
+          );
+        }
+
+        db.prepare(
+          `INSERT INTO bookings (booking_id, ride_id, passenger_id, seats_booked, pickup_name, pickup_lat, pickup_lng,
+             dropoff_name, dropoff_lat, dropoff_lng, distance_km, total_price_kz, status, request_id, offer_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?)`,
+        ).run(
+          booking.booking_id,
+          booking.ride_id,
+          booking.passenger_id,
+          booking.seats_booked,
+          booking.pickup_name,
+          booking.pickup_lat,
+          booking.pickup_lng,
+          booking.dropoff_name,
+          booking.dropoff_lat,
+          booking.dropoff_lng,
+          booking.distance_km,
+          booking.total_price_kz,
+          booking.request_id,
+          booking.offer_id,
+          stamp,
+        );
+        db.prepare(
+          `INSERT INTO payments (payment_id, booking_id, payer_id, amount_kz, method, status, paid_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+        ).run(payment.payment_id, payment.booking_id, payment.payer_id, payment.amount_kz, payment.method, stamp, stamp);
+        db.prepare(
+          `INSERT INTO threads (thread_id, ride_id, booking_id, driver_id, passenger_id, status, created_at)
+           VALUES (?, ?, ?, ?, ?, 'active', ?)`,
+        ).run(thread.thread_id, thread.ride_id, thread.booking_id, thread.driver_id, thread.passenger_id, stamp);
+        db.prepare(
+          `INSERT INTO messages (message_id, thread_id, sender_id, sender_role, type, body, sent_at, read_at)
+           VALUES (?, ?, ?, 'driver', 'system', ?, ?, NULL)`,
+        ).run(systemMessage.message_id, systemMessage.thread_id, systemMessage.sender_id, systemMessage.body, stamp);
+
+        db.prepare(
+          `UPDATE trip_requests
+           SET status = 'accepted', exact_pickup_name = ?, exact_pickup_lat = ?, exact_pickup_lng = ?, updated_at = ?
+           WHERE request_id = ?`,
+        ).run(exactPickup.name, exactPickup.lat, exactPickup.lng, stamp, freshRequest.request_id);
+        db.prepare("UPDATE request_offers SET status = 'accepted', updated_at = ? WHERE offer_id = ?").run(
+          stamp,
+          freshOffer.offer_id,
+        );
+        db.prepare(
+          `UPDATE request_offers SET status = 'declined', updated_at = ?
+           WHERE request_id = ? AND offer_id <> ? AND status = 'pending'`,
+        ).run(stamp, freshRequest.request_id, freshOffer.offer_id);
+        const nextStatus = available - freshRequest.seats > 0 ? "active" : "full";
+        db.prepare("UPDATE rides SET status = ?, updated_at = ? WHERE ride_id = ?").run(
+          nextStatus,
+          stamp,
+          freshRide.ride_id,
+        );
+        return {
+          booking_id: booking.booking_id,
+          thread_id: thread.thread_id,
+          request_id: freshRequest.request_id,
+          offer_id: freshOffer.offer_id,
+          total_price_kz: price,
+        };
+      });
+    },
+    { auth: true, complete: true, status: 201 },
   );
 
   // ---------------------------------------------------------------------------

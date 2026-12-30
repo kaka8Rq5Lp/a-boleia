@@ -166,7 +166,21 @@ export function RideDetailScreen({
         </View>
 
         <View style={styles.card}>
-          <Text style={styles.cardTitle}>Rota e paragens</Text>
+          <View style={styles.cardTitleRow}>
+            <Text style={[styles.cardTitle, styles.routeCardTitle]}>Rota e paragens</Text>
+            <View style={styles.routeBadges}>
+              {route.kind === "official" ? (
+                <View style={styles.officialBadge}>
+                  <Text style={styles.officialBadgeText}>Rota oficial</Text>
+                </View>
+              ) : null}
+              {route.visibility === "public" && route.kind !== "official" ? (
+                <View style={styles.publicBadge}>
+                  <Text style={styles.publicBadgeText}>Rota pública</Text>
+                </View>
+              ) : null}
+            </View>
+          </View>
           <RouteTimeline route={route} />
         </View>
 
@@ -286,6 +300,31 @@ const styles = StyleSheet.create({
     ...theme.shadows.card,
   },
   cardTitle: { ...theme.typography.section, marginBottom: theme.spacing.lg },
+  cardTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: theme.spacing.sm,
+    marginBottom: theme.spacing.lg,
+  },
+  cardTitleRowTitle: { ...theme.typography.section },
+  routeBadges: { flexDirection: "row", flexWrap: "wrap", gap: theme.spacing.xs },
+  officialBadge: {
+    backgroundColor: theme.colors.accent,
+    borderRadius: theme.radius.pill,
+    paddingHorizontal: theme.spacing.sm,
+    paddingVertical: 3,
+  },
+  officialBadgeText: { ...theme.typography.smallStrong, fontSize: 11, color: theme.colors.primaryDark },
+  publicBadge: {
+    backgroundColor: theme.colors.primarySoft,
+    borderRadius: theme.radius.pill,
+    paddingHorizontal: theme.spacing.sm,
+    paddingVertical: 3,
+  },
+  publicBadgeText: { ...theme.typography.smallStrong, fontSize: 11, color: theme.colors.primary },
+  routeCardTitle: { ...theme.typography.section, marginBottom: 0 },
   notes: {
     ...theme.typography.body,
     color: theme.colors.textMuted,

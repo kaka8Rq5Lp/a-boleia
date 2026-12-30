@@ -1,6 +1,10 @@
 /** Domain models and rules for the shared-ride app. All timestamps use ISO 8601. */
 
-export const MAX_DETOUR_MIN = 5;
+export const DEFAULT_MAX_DETOUR_MIN = 10;
+export const MAX_DETOUR_MIN = DEFAULT_MAX_DETOUR_MIN;
+export const MAX_DETOUR_KM = 5;
+export const DETOUR_MIN_OPTIONS = [0, 5, 10] as const;
+export type DetourMinOption = (typeof DETOUR_MIN_OPTIONS)[number];
 export const MIN_RIDE_PRICE_KZ = 300;
 export const PRICE_ROUNDING_STEP_KZ = 50;
 export const CHAT_CLOSE_AFTER_COMPLETION_MS = 2 * 60 * 60 * 1000;
@@ -14,6 +18,8 @@ export const ID_PREFIXES = {
   thread: "thread",
   message: "msg",
   location: "loc",
+  request: "req",
+  offer: "offer",
 } as const;
 
 export type Gender = "male" | "female";
@@ -30,6 +36,10 @@ export type PaymentStatus = "pending" | "paid" | "refunded" | "failed";
 export type ThreadStatus = "active" | "closed";
 export type SenderRole = "driver" | "passenger";
 export type MessageType = "text" | "location" | "system";
+export type RouteKind = "official" | "driver";
+export type RouteVisibility = "private" | "public";
+export type TripRequestStatus = "open" | "accepted" | "cancelled" | "expired";
+export type OfferStatus = "pending" | "accepted" | "declined" | "withdrawn" | "expired";
 
 export interface Verification {
   status: VerificationStatus;
@@ -112,8 +122,60 @@ export interface Route {
   weekdays: Weekday[];
   departure_time: string;
   return_time: string | null;
+  kind: RouteKind;
+  visibility: RouteVisibility;
+  provider: string;
+  waypoints_hash: string;
   created_at: string;
   updated_at: string;
+}
+
+/** Passenger trip request: only the approximate zone is public until a driver is accepted. */
+export interface TripRequest {
+  request_id: string;
+  passenger_id: string;
+  passenger_public?: PublicProfile;
+  origin: Location;
+  exact_pickup: Location | null;
+  destination: Location;
+  departure_at: string;
+  seats: number;
+  offered_price_kz: number;
+  max_detour_min: number;
+  status: TripRequestStatus;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Driver response to a trip request: accept the fixed price or counter-propose value + pickup point. */
+export interface RequestOffer {
+  offer_id: string;
+  request_id: string;
+  driver_id: string;
+  driver_public?: PublicProfile;
+  ride_id: string;
+  price_kz: number;
+  pickup: Location;
+  detour_min: number;
+  detour_km: number;
+  route_duration_min: number;
+  route_distance_km: number;
+  status: OfferStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RequestMatch {
+  request_id: string;
+  ride_id: string;
+  route_id: string;
+  departure_at: string;
+  detour_min: number;
+  detour_km: number;
+  max_detour_min: number;
+  compatible: boolean;
+  reason: string;
 }
 
 export interface PublicProfile {
@@ -162,6 +224,8 @@ export interface Booking {
   distance_km: number;
   total_price_kz: number;
   status: BookingStatus;
+  request_id?: string | null;
+  offer_id?: string | null;
   created_at: string;
 }
 
@@ -245,6 +309,9 @@ export interface AppState {
   popular_routes: PopularRoute[];
   pending_verifications: PendingVerification[];
   device_locations: DeviceLocation[];
+  requests: TripRequest[];
+  offers: RequestOffer[];
+  admin_routes: Route[];
 }
 
 export interface AuthSessionResponse {
@@ -270,7 +337,7 @@ export interface Pricing {
   rounding_step_kz: number;
 }
 
-export type ModelName = "user" | "vehicle" | "route" | "ride" | "booking" | "payment" | "thread" | "message" | "pricing" | "device_location";
+export type ModelName = "user" | "vehicle" | "route" | "ride" | "booking" | "payment" | "thread" | "message" | "pricing" | "device_location" | "trip_request" | "request_offer";
 export type ValidationIssue = { path: string; message: string };
 const enumValues = {
   gender: ["male", "female"], role: ["passenger", "driver", "both"],
@@ -283,6 +350,9 @@ const enumValues = {
   paymentMethod: ["cash", "transfer"], paymentStatus: ["pending", "paid", "refunded", "failed"],
   threadStatus: ["active", "closed"], senderRole: ["driver", "passenger"], messageType: ["text", "location", "system"],
   locationRole: ["driver", "passenger"],
+  routeKind: ["official", "driver"], routeVisibility: ["private", "public"],
+  requestStatus: ["open", "accepted", "cancelled", "expired"],
+  offerStatus: ["pending", "accepted", "declined", "withdrawn", "expired"],
 } as const;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -354,8 +424,12 @@ export function validateModel(model: ModelName, value: unknown): ValidationIssue
       if (!Array.isArray(obj.stops)) errors.push({ path: "stops", message: "must be an array" });
       else obj.stops.forEach((s, i) => { if (!isRecord(s)) errors.push({ path: `stops[${i}]`, message: "must be an object" }); else { loc(s, `stops[${i}]`); if (!isInt(s.order) || s.order < 1) errors.push({ path: `stops[${i}].order`, message: "must be a positive integer" }); } });
       if (Array.isArray(obj.stops) && obj.stops.every(isRecord)) { const orders = obj.stops.map(s => s.order); if (new Set(orders).size !== orders.length || orders.some((n, i) => n !== i + 1)) errors.push({ path: "stops", message: "orders must be unique and sequential from 1" }); }
-      num("distance_km", 0); num("duration_min", 0); req("max_detour_min", v => v === MAX_DETOUR_MIN, `must be exactly ${MAX_DETOUR_MIN}`); str("polyline"); bool("is_recurring");
+      num("distance_km", 0); num("duration_min", 0); req("max_detour_min", v => (DETOUR_MIN_OPTIONS as readonly unknown[]).includes(v), `must be one of ${DETOUR_MIN_OPTIONS.join(", ")}`); str("polyline"); bool("is_recurring");
       if (!Array.isArray(obj.weekdays) || obj.weekdays.some(d => !enumValues.weekday.includes(d as never))) errors.push({ path: "weekdays", message: "must contain supported weekday enum values" });
+      if (obj.kind !== undefined) en("kind", enumValues.routeKind);
+      if (obj.visibility !== undefined) en("visibility", enumValues.routeVisibility);
+      if (obj.provider !== undefined) str("provider");
+      if (obj.waypoints_hash !== undefined) req("waypoints_hash", isString, "must be a string");
       req("departure_time", isTime, "must use HH:mm"); req("return_time", v => v === null || isTime(v), "must be null or HH:mm"); iso("created_at"); iso("updated_at"); break;
     }
     case "ride":
@@ -403,8 +477,24 @@ export function validateModel(model: ModelName, value: unknown): ValidationIssue
       req("speed_mps", v => v === null || (isNum(v) && v >= 0));
       iso("recorded_at"); iso("created_at");
       break;
+    case "trip_request":
+      id("request_id", "req"); id("passenger_id", "usr"); loc(obj.origin, "origin"); loc(obj.destination, "destination");
+      req("exact_pickup", v => v === null || isRecord(v)); iso("departure_at"); integer("seats", 1);
+      req("offered_price_kz", v => isInt(v) && v >= MIN_RIDE_PRICE_KZ && v % PRICE_ROUNDING_STEP_KZ === 0, `must be a multiple of ${PRICE_ROUNDING_STEP_KZ} Kz and at least ${MIN_RIDE_PRICE_KZ} Kz`);
+      req("max_detour_min", v => (DETOUR_MIN_OPTIONS as readonly unknown[]).includes(v));
+      en("status", enumValues.requestStatus); req("notes", isString); iso("created_at"); iso("updated_at"); break;
+    case "request_offer":
+      id("offer_id", "offer"); id("request_id", "req"); id("driver_id", "usr"); id("ride_id", "ride");
+      req("price_kz", v => isInt(v) && v >= MIN_RIDE_PRICE_KZ && v % PRICE_ROUNDING_STEP_KZ === 0, `must be a multiple of ${PRICE_ROUNDING_STEP_KZ} Kz and at least ${MIN_RIDE_PRICE_KZ} Kz`);
+      loc(obj.pickup, "pickup"); num("detour_min", 0); num("detour_km", 0); num("route_duration_min", 0); num("route_distance_km", 0);
+      en("status", enumValues.offerStatus); iso("created_at"); iso("updated_at"); break;
   }
   return errors;
+}
+
+/** Extra detour is allowed only while both limits hold (what happens first wins). */
+export function isWithinDetourLimits(detourMin: number, detourKm: number, maxDetourMin: number): boolean {
+  return Number.isFinite(detourMin) && Number.isFinite(detourKm) && detourMin <= maxDetourMin && detourKm <= MAX_DETOUR_KM;
 }
 
 function hasApprovedVerification(user: User): boolean {
@@ -576,7 +666,7 @@ export function applyRouteEdit(previous: Route, proposed: Route, confirmedBookin
     route_id: previous.route_id,
     driver_id: previous.driver_id,
     version: previous.version + 1,
-    max_detour_min: MAX_DETOUR_MIN,
+    max_detour_min: proposed.max_detour_min ?? previous.max_detour_min,
     created_at: previous.created_at,
     updated_at: angolaNow(),
   };

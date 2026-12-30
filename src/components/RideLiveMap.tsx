@@ -4,6 +4,7 @@ import type { DeviceLocation, Ride, Route } from "../domain/carpooling";
 import {
   createGoogleMapController,
   createLeafletMapController,
+  createMapLibreMapController,
   decodePolyline,
   type GeoPoint,
   type LiveMapController,
@@ -40,6 +41,12 @@ function routeToPoints(route: Route): GeoPoint[] {
 }
 
 const GOOGLE_MAPS_API_KEY = (process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY || "").trim();
+
+const PROVIDER_LABEL: Record<LiveMapProvider, string> = {
+  google: "Google Maps",
+  maplibre: "OpenFreeMap · MapLibre",
+  osm: "OpenStreetMap",
+};
 
 export function RideLiveMap({ ride, route, locations, currentUserId }: RideLiveMapProps) {
   const containerRef = useRef<ComponentRef<typeof View> | null>(null);
@@ -98,7 +105,23 @@ export function RideLiveMap({ ride, route, locations, currentUserId }: RideLiveM
           }
           created = googleController;
         } catch (error) {
-          console.warn("[map] Google Maps indisponível, a usar OpenStreetMap:", error);
+          console.warn("[map] Google Maps indisponível, a usar MapLibre/OpenFreeMap:", error);
+        }
+      }
+      if (!created) {
+        const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+        if (!offline) {
+          try {
+            const mapLibreController = await createMapLibreMapController(node);
+            if (cancelled) {
+              mapLibreController.destroy();
+              return;
+            }
+            created = mapLibreController;
+          } catch (error) {
+            console.warn("[map] MapLibre/OpenFreeMap indisponível, a usar Leaflet/OSM:", error);
+            if (node) node.innerHTML = "";
+          }
         }
       }
       if (!created) {
@@ -147,7 +170,7 @@ export function RideLiveMap({ ride, route, locations, currentUserId }: RideLiveM
 
       {provider ? (
         <View style={styles.providerPill} pointerEvents="none">
-          <Text style={styles.providerText}>{provider === "google" ? "Google Maps" : "OpenStreetMap"}</Text>
+          <Text style={styles.providerText}>{PROVIDER_LABEL[provider]}</Text>
         </View>
       ) : null}
 

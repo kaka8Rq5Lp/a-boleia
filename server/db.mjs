@@ -112,14 +112,30 @@ CREATE TABLE IF NOT EXISTS routes (
   stops_json TEXT NOT NULL,
   distance_km REAL NOT NULL,
   duration_min INTEGER NOT NULL,
-  max_detour_min INTEGER NOT NULL,
+  max_detour_min INTEGER NOT NULL DEFAULT 10,
   polyline TEXT NOT NULL,
   is_recurring INTEGER NOT NULL DEFAULT 0,
   weekdays_json TEXT NOT NULL DEFAULT '[]',
   departure_time TEXT NOT NULL,
   return_time TEXT,
+  kind TEXT NOT NULL DEFAULT 'driver',
+  visibility TEXT NOT NULL DEFAULT 'private',
+  provider TEXT NOT NULL DEFAULT 'osrm',
+  waypoints_hash TEXT NOT NULL DEFAULT '',
+  active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_routes_owner ON routes (driver_id, active);
+CREATE INDEX IF NOT EXISTS idx_routes_library ON routes (kind, visibility, active);
+
+CREATE TABLE IF NOT EXISTS route_cache (
+  waypoints_hash TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  distance_km REAL NOT NULL,
+  duration_min INTEGER NOT NULL,
+  polyline TEXT NOT NULL,
+  created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS rides (
@@ -157,10 +173,56 @@ CREATE TABLE IF NOT EXISTS bookings (
   distance_km REAL NOT NULL,
   total_price_kz INTEGER NOT NULL,
   status TEXT NOT NULL,
+  request_id TEXT,
+  offer_id TEXT,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bookings_ride ON bookings (ride_id, status);
 CREATE INDEX IF NOT EXISTS idx_bookings_passenger ON bookings (passenger_id);
+
+CREATE TABLE IF NOT EXISTS trip_requests (
+  request_id TEXT PRIMARY KEY,
+  passenger_id TEXT NOT NULL,
+  origin_name TEXT NOT NULL,
+  origin_lat REAL NOT NULL,
+  origin_lng REAL NOT NULL,
+  exact_pickup_name TEXT,
+  exact_pickup_lat REAL,
+  exact_pickup_lng REAL,
+  destination_name TEXT NOT NULL,
+  destination_lat REAL NOT NULL,
+  destination_lng REAL NOT NULL,
+  departure_at TEXT NOT NULL,
+  seats INTEGER NOT NULL DEFAULT 1,
+  offered_price_kz INTEGER NOT NULL,
+  max_detour_min INTEGER NOT NULL DEFAULT 10,
+  status TEXT NOT NULL DEFAULT 'open',
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trip_requests_status ON trip_requests (status, departure_at);
+CREATE INDEX IF NOT EXISTS idx_trip_requests_passenger ON trip_requests (passenger_id);
+
+CREATE TABLE IF NOT EXISTS request_offers (
+  offer_id TEXT PRIMARY KEY,
+  request_id TEXT NOT NULL,
+  driver_id TEXT NOT NULL,
+  ride_id TEXT NOT NULL,
+  price_kz INTEGER NOT NULL,
+  pickup_name TEXT NOT NULL,
+  pickup_lat REAL NOT NULL,
+  pickup_lng REAL NOT NULL,
+  detour_min INTEGER NOT NULL DEFAULT 0,
+  detour_km REAL NOT NULL DEFAULT 0,
+  route_duration_min INTEGER NOT NULL DEFAULT 0,
+  route_distance_km REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_request_offers_request ON request_offers (request_id, status);
+CREATE INDEX IF NOT EXISTS idx_request_offers_driver ON request_offers (driver_id, status);
 
 CREATE TABLE IF NOT EXISTS payments (
   payment_id TEXT PRIMARY KEY,
@@ -276,6 +338,21 @@ export function openDb(dbPath) {
   if (!migratedColumns.some((column) => column.name === "email_verified")) {
     db.exec("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;");
   }
+
+  // Incremental migrations for databases created before the marketplace milestone.
+  const ensureColumn = (table, column, definition) => {
+    const columns = db.prepare(`PRAGMA table_info(${table})`).all();
+    if (!columns.some((item) => item.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  };
+  ensureColumn("routes", "kind", "TEXT NOT NULL DEFAULT 'driver'");
+  ensureColumn("routes", "visibility", "TEXT NOT NULL DEFAULT 'private'");
+  ensureColumn("routes", "provider", "TEXT NOT NULL DEFAULT 'osrm'");
+  ensureColumn("routes", "waypoints_hash", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn("routes", "active", "INTEGER NOT NULL DEFAULT 1");
+  ensureColumn("bookings", "request_id", "TEXT");
+  ensureColumn("bookings", "offer_id", "TEXT");
   return db;
 }
 

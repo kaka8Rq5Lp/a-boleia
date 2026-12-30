@@ -7,6 +7,7 @@ import path from "node:path";
 import { createApp } from "../app.mjs";
 import { openDb } from "../db.mjs";
 import { AppError } from "../errors.mjs";
+import { createOsmGeo, waypointsHash } from "../geo.mjs";
 import { createUploads } from "../uploads.mjs";
 import { angolaDateInput, angolaIso } from "../../src/format.ts";
 
@@ -46,7 +47,7 @@ function futureDateLabel(daysAhead) {
   return `${day}/${month}/${year}`;
 }
 
-async function startServer() {
+async function startServer(options = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "boleia-test-"));
   const db = openDb(":memory:");
   const uploads = createUploads({ dir: path.join(tmp, "uploads") });
@@ -74,7 +75,7 @@ async function startServer() {
   };
   const app = createApp({
     db,
-    geo: createStubGeo(),
+    geo: options.geo ?? createStubGeo(),
     sms,
     email,
     uploads,
@@ -1074,4 +1075,699 @@ test("A Boleia API — fluxo real completo", async (t) => {
     const after = await call("GET", "/api/me", { token: temp.token });
     assert.equal(after.status, 401);
   });
+});
+
+async function registerActor(call, sms, { phone, name, role, gender = "female" }) {
+  const otpRequest = await call("POST", "/api/auth/request-otp", { body: { phone } });
+  assert.equal(otpRequest.status, 200, JSON.stringify(otpRequest.data));
+  const normalized = `+244${phone.replace(/\D/g, "").slice(-9)}`;
+  const code = sms.lastCode(normalized);
+  const verify = await call("POST", "/api/auth/verify-otp", { body: { phone, code } });
+  assert.equal(verify.status, 200, JSON.stringify(verify.data));
+  const token = verify.data.token;
+  const upload = await call("POST", "/api/uploads", {
+    token,
+    body: { data_base64: PNG_BASE64, mime_type: "image/png" },
+  });
+  assert.equal(upload.status, 201, JSON.stringify(upload.data));
+  const patched = await call("PATCH", "/api/me", {
+    token,
+    body: { full_name: name, gender, role, photo_url: upload.data.url },
+  });
+  assert.equal(patched.status, 200, JSON.stringify(patched.data));
+  return { token, userId: verify.data.user.user_id, photoUrl: upload.data.url };
+}
+
+async function submitAndApproveVerification(call, adminToken, token, level) {
+  const upload = async (mime = "image/png") => {
+    const response = await call("POST", "/api/uploads", {
+      token,
+      body: { data_base64: PNG_BASE64, mime_type: mime },
+    });
+    assert.equal(response.status, 201, JSON.stringify(response.data));
+    return response.data.url;
+  };
+  const body = {
+    level,
+    bi_document_url: await upload("image/png"),
+    selfie_url: await upload("image/jpeg"),
+  };
+  if (level === "driver") {
+    body.license_url = await upload("image/png");
+    body.vehicle_document_url = await upload("image/jpeg");
+    body.vehicle = {
+      type: "car",
+      brand: "Toyota",
+      model: "Corolla",
+      year: 2019,
+      color: "Branco",
+      plate: "LD-77-88-BB",
+      seats_total: 4,
+      has_ac: true,
+      photo_url: await upload("image/png"),
+    };
+  }
+  const submit = await call("POST", "/api/verification", { token, body });
+  assert.equal(submit.status, 201, JSON.stringify(submit.data));
+  const approve = await call("POST", `/api/admin/verifications/${submit.data.verification_id}/review`, {
+    token: adminToken,
+    body: { action: "approve" },
+  });
+  assert.equal(approve.status, 200, JSON.stringify(approve.data));
+}
+
+test("Motor de rotas: ORS com waypoints obrigatórios, cache e fallback OSRM", async () => {
+  const db = openDb(":memory:");
+  try {
+    const points = [
+      { name: "Viana", lat: -8.903, lng: 13.374 },
+      { name: "Cazenga", lat: -8.827, lng: 13.295 },
+      { name: "Mutamba", lat: -8.814, lng: 13.23 },
+    ];
+    const calls = [];
+    const fakeFetch = async (url, options = {}) => {
+      calls.push({ url: String(url), options });
+      if (String(url).includes("openrouteservice")) {
+        return {
+          ok: true,
+          async json() {
+            return { routes: [{ summary: { distance: 12345, duration: 900 }, geometry: "ors_polyline" }] };
+          },
+        };
+      }
+      throw new Error(`Chamada inesperada: ${url}`);
+    };
+    const geo = createOsmGeo({
+      db,
+      userAgent: "test-agent",
+      fetchImpl: fakeFetch,
+      minIntervalMs: 0,
+      orsApiKey: "secret-ors",
+    });
+    assert.equal(geo.provider, "ors");
+    assert.equal(geo.orsConfigured, true);
+
+    const first = await geo.route(points);
+    assert.equal(first.provider, "ors");
+    assert.equal(first.distance_km, 12.3);
+    assert.equal(first.duration_min, 15);
+    assert.equal(first.polyline, "ors_polyline");
+    assert.equal(first.waypoints_hash, waypointsHash(points));
+    const orsCall = calls.find((item) => item.url.includes("openrouteservice"));
+    assert.ok(orsCall);
+    assert.equal(orsCall.options.method, "POST");
+    assert.equal(orsCall.options.headers.Authorization, "secret-ors");
+    const sentBody = JSON.parse(orsCall.options.body);
+    assert.deepEqual(
+      sentBody.coordinates,
+      points.map((point) => [point.lng, point.lat]),
+    );
+    assert.equal(calls.length, 1);
+
+    // Same ordered waypoints are served from the SQLite cache.
+    const cached = await geo.route(points);
+    assert.deepEqual(cached, first);
+    assert.equal(calls.length, 1);
+
+    const points2 = [
+      { name: "Talatona", lat: -8.915, lng: 13.185 },
+      { name: "Mutamba", lat: -8.814, lng: 13.23 },
+    ];
+    let orsAttempts = 0;
+    let osrmCalls = 0;
+    const fallbackFetch = async (url) => {
+      if (String(url).includes("openrouteservice")) {
+        orsAttempts += 1;
+        return { ok: false, status: 503, async json() { return {}; } };
+      }
+      if (String(url).includes("router.project-osrm.org")) {
+        osrmCalls += 1;
+        const coords = String(url).split("/route/v1/driving/")[1].split("?")[0].split(";");
+        assert.deepEqual(
+          coords,
+          points2.map((point) => `${point.lng},${point.lat}`),
+        );
+        return {
+          ok: true,
+          async json() {
+            return { routes: [{ distance: 16000, duration: 1200, geometry: "osrm_polyline" }] };
+          },
+        };
+      }
+      throw new Error(`Chamada inesperada: ${url}`);
+    };
+    const geoFallback = createOsmGeo({
+      db,
+      userAgent: "test-agent",
+      fetchImpl: fallbackFetch,
+      minIntervalMs: 0,
+      orsApiKey: "secret-ors",
+    });
+    const fallback = await geoFallback.route(points2);
+    assert.equal(orsAttempts, 1);
+    assert.equal(osrmCalls, 1);
+    assert.equal(fallback.provider, "osrm");
+    assert.equal(fallback.distance_km, 16);
+    assert.equal(fallback.duration_min, 20);
+    assert.equal(fallback.polyline, "osrm_polyline");
+    assert.equal(fallback.waypoints_hash, waypointsHash(points2));
+
+    // Fallback results are cached too.
+    const fallbackCached = await geoFallback.route(points2);
+    assert.deepEqual(fallbackCached, fallback);
+    assert.equal(osrmCalls, 1);
+  } finally {
+    db.close();
+  }
+});
+
+function createMarketGeo() {
+  const places = {
+    viana: { lat: -8.903, lng: 13.374 },
+    estalagem: { lat: -8.885, lng: 13.335 },
+    mutamba: { lat: -8.814, lng: 13.23 },
+    cazenga: { lat: -8.827, lng: 13.295 },
+    talatona: { lat: -8.915, lng: 13.185 },
+    longe: { lat: -8.895, lng: 13.385 },
+  };
+  return {
+    provider: "ors",
+    iterable: true,
+    async geocode(rawName) {
+      const name = String(rawName).trim();
+      const point = places[name.toLowerCase()];
+      if (!point) throw new AppError(422, `Não encontrámos "${name}" em Angola.`, "place_not_found");
+      return { name, lat: point.lat, lng: point.lng };
+    },
+    async route(points) {
+      const names = points.map((point) => String(point.name ?? "").toLowerCase());
+      let distance = 20;
+      let duration = 40;
+      if (names.includes("estalagem")) {
+        distance += 3;
+        duration += 7;
+      }
+      if (names.includes("longe")) {
+        distance += 8;
+        duration += 15;
+      }
+      return {
+        distance_km: distance,
+        duration_min: duration,
+        polyline: "stub_market_polyline",
+        provider: "ors",
+        waypoints_hash: waypointsHash(points),
+      };
+    },
+  };
+}
+
+test("Marketplace: rotas, pedidos, matching, ofertas, reserva e cancelamentos", async (t) => {
+  const ctx = await startServer({ geo: createMarketGeo() });
+  t.after(() => ctx.close());
+  const { call, db, sms } = ctx;
+
+  const driver = await registerActor(call, sms, {
+    phone: "923 200 001",
+    name: "Motorista Mercado",
+    role: "driver",
+  });
+  const passenger = await registerActor(call, sms, {
+    phone: "923 200 002",
+    name: "Passageira Mercado",
+    role: "passenger",
+  });
+  const admin = await registerActor(call, sms, {
+    phone: "923 200 003",
+    name: "Administrador Mercado",
+    role: "passenger",
+  });
+  db.prepare("UPDATE users SET is_admin = 1 WHERE user_id = ?").run(admin.userId);
+  await submitAndApproveVerification(call, admin.token, driver.token, "driver");
+  await submitAndApproveVerification(call, admin.token, passenger.token, "passenger");
+
+  // --- Route library: driver private -> public, admin official/promote/demote ---
+  const deniedRoute = await call("POST", "/api/routes", {
+    token: passenger.token,
+    body: { origin_name: "Viana", destination_name: "Mutamba" },
+  });
+  assert.equal(deniedRoute.status, 403);
+  assert.equal(deniedRoute.data.code, "driver_not_verified");
+
+  const badDetourRoute = await call("POST", "/api/routes", {
+    token: driver.token,
+    body: { origin_name: "Viana", destination_name: "Mutamba", max_detour_min: 7 },
+  });
+  assert.equal(badDetourRoute.status, 422);
+  assert.equal(badDetourRoute.data.code, "invalid_detour");
+
+  const routeCreated = await call("POST", "/api/routes", {
+    token: driver.token,
+    body: {
+      origin_name: "Viana",
+      destination_name: "Mutamba",
+      stops: ["Cazenga"],
+      max_detour_min: 5,
+      departure_time: "07:30",
+      recurring: true,
+    },
+  });
+  assert.equal(routeCreated.status, 201, JSON.stringify(routeCreated.data));
+  const driverRouteId = routeCreated.data.route_id;
+  const createdRoute = routeCreated.data.route;
+  assert.equal(createdRoute.kind, "driver");
+  assert.equal(createdRoute.visibility, "private");
+  assert.equal(createdRoute.max_detour_min, 5);
+  assert.equal(createdRoute.provider, "ors");
+  assert.equal(createdRoute.waypoints_hash, waypointsHash([
+    { lat: -8.903, lng: 13.374 },
+    { lat: -8.827, lng: 13.295 },
+    { lat: -8.814, lng: 13.23 },
+  ]));
+  assert.deepEqual(createdRoute.stops.map((stop) => [stop.name, stop.order]), [["Cazenga", 1]]);
+  assert.equal(createdRoute.distance_km, 20);
+  assert.equal(createdRoute.duration_min, 40);
+  assert.deepEqual(createdRoute.weekdays, ["mon", "tue", "wed", "thu", "fri"]);
+
+  const passengerPrivateRoutes = await call("GET", "/api/routes", { token: passenger.token });
+  assert.equal(passengerPrivateRoutes.data.routes.some((route) => route.route_id === driverRouteId), false);
+  const driverRoutesBefore = await call("GET", "/api/routes", { token: driver.token });
+  assert.equal(driverRoutesBefore.data.routes.some((route) => route.route_id === driverRouteId), true);
+
+  const forbiddenPatch = await call("PATCH", `/api/routes/${driverRouteId}`, {
+    token: passenger.token,
+    body: { visibility: "public" },
+  });
+  assert.equal(forbiddenPatch.status, 403);
+  const publishedRoute = await call("PATCH", `/api/routes/${driverRouteId}`, {
+    token: driver.token,
+    body: { visibility: "public" },
+  });
+  assert.equal(publishedRoute.status, 200, JSON.stringify(publishedRoute.data));
+  assert.equal(publishedRoute.data.route.visibility, "public");
+  const passengerPublicRoutes = await call("GET", "/api/routes", { token: passenger.token });
+  assert.equal(passengerPublicRoutes.data.routes.some((route) => route.route_id === driverRouteId), true);
+
+  const nonAdminOfficial = await call("POST", "/api/admin/routes/official", {
+    token: driver.token,
+    body: { origin_name: "Viana", destination_name: "Mutamba" },
+  });
+  assert.equal(nonAdminOfficial.status, 403);
+
+  const officialCreated = await call("POST", "/api/admin/routes/official", {
+    token: admin.token,
+    body: { origin_name: "Viana", destination_name: "Mutamba", stops: ["Cazenga"], max_detour_min: 10 },
+  });
+  assert.equal(officialCreated.status, 201, JSON.stringify(officialCreated.data));
+  const officialRouteId = officialCreated.data.route_id;
+  assert.equal(officialCreated.data.route.kind, "official");
+  assert.equal(officialCreated.data.route.visibility, "public");
+  assert.equal(officialCreated.data.route.max_detour_min, 10);
+
+  const promoted = await call("POST", `/api/admin/routes/${driverRouteId}/promote`, { token: admin.token });
+  assert.equal(promoted.status, 200, JSON.stringify(promoted.data));
+  assert.equal(promoted.data.route.kind, "official");
+  assert.equal(promoted.data.route.visibility, "public");
+  const adminRoutes = await call("GET", "/api/admin/routes", { token: admin.token });
+  assert.equal(adminRoutes.data.routes.some((route) => route.route_id === driverRouteId), true);
+  assert.equal((await call("GET", "/api/admin/routes", { token: driver.token })).status, 403);
+
+  const demoted = await call("POST", `/api/admin/routes/${driverRouteId}/demote`, { token: admin.token });
+  assert.equal(demoted.status, 200, JSON.stringify(demoted.data));
+  assert.equal(demoted.data.route.kind, "driver");
+  assert.equal(demoted.data.route.visibility, "private");
+
+  // --- Rides using a stored route, cloning when max detour differs ---
+  const rideOfficial = await call("POST", "/api/rides", {
+    token: driver.token,
+    body: {
+      route_id: officialRouteId,
+      date: futureDateLabel(2),
+      time: "08:00",
+      seats: 2,
+      price_kz: 1200,
+    },
+  });
+  assert.equal(rideOfficial.status, 201, JSON.stringify(rideOfficial.data));
+  assert.equal(rideOfficial.data.route_id, officialRouteId);
+  const officialRideId = rideOfficial.data.ride_id;
+
+  const rideClone = await call("POST", "/api/rides", {
+    token: driver.token,
+    body: {
+      route_id: officialRouteId,
+      max_detour_min: 5,
+      date: futureDateLabel(2),
+      time: "09:00",
+      seats: 2,
+      price_kz: 1200,
+    },
+  });
+  assert.equal(rideClone.status, 201, JSON.stringify(rideClone.data));
+  assert.notEqual(rideClone.data.route_id, officialRouteId);
+  const cloneRideId = rideClone.data.ride_id;
+  const cloneRouteId = rideClone.data.route_id;
+  const driverRoutesWithClone = await call("GET", "/api/routes", { token: driver.token });
+  const cloned = driverRoutesWithClone.data.routes.find((route) => route.route_id === cloneRouteId);
+  assert.ok(cloned);
+  assert.equal(cloned.kind, "driver");
+  assert.equal(cloned.visibility, "private");
+  assert.equal(cloned.max_detour_min, 5);
+  assert.equal(cloned.origin.name, "Viana");
+  assert.equal(cloned.destination.name, "Mutamba");
+  assert.deepEqual(cloned.stops.map((stop) => stop.name), ["Cazenga"]);
+  assert.equal(cloned.provider, "ors");
+  assert.ok(cloned.waypoints_hash);
+  const officialAfterClone = driverRoutesWithClone.data.routes.find((route) => route.route_id === officialRouteId);
+  assert.equal(officialAfterClone.max_detour_min, 10);
+
+  // --- Passenger request: approximate zone only until exact pickup is confirmed ---
+  const driverRequestDenied = await call("POST", "/api/requests", {
+    token: driver.token,
+    body: {
+      origin_name: "Estalagem",
+      destination_name: "Mutamba",
+      date: futureDateLabel(2),
+      time: "08:30",
+      seats: 1,
+      offered_price_kz: 1200,
+    },
+  });
+  assert.equal(driverRequestDenied.status, 403);
+  assert.equal(driverRequestDenied.data.code, "passenger_not_verified");
+
+  const requestCreated = await call("POST", "/api/requests", {
+    token: passenger.token,
+    body: {
+      origin_name: "Estalagem",
+      destination_name: "Mutamba",
+      date: futureDateLabel(2),
+      time: "08:30",
+      seats: 1,
+      offered_price_kz: 1200,
+      max_detour_min: 10,
+      notes: "Tenho uma mala pequena.",
+    },
+  });
+  assert.equal(requestCreated.status, 201, JSON.stringify(requestCreated.data));
+  const requestId = requestCreated.data.request_id;
+  assert.equal(requestCreated.data.request.origin.name, "Estalagem");
+  assert.equal(requestCreated.data.request.exact_pickup, null);
+  assert.equal(requestCreated.data.request.status, "open");
+
+  const driverStateBeforeExact = await call("GET", "/api/state", { token: driver.token });
+  const driverRequestBeforeExact = driverStateBeforeExact.data.requests.find((item) => item.request_id === requestId);
+  assert.ok(driverRequestBeforeExact);
+  assert.equal(driverRequestBeforeExact.exact_pickup, null);
+  assert.equal(driverRequestBeforeExact.passenger_public.full_name, undefined);
+  assert.equal(driverRequestBeforeExact.passenger_public.phone, undefined);
+
+  const driverRequestsList = await call("GET", "/api/requests", { token: driver.token });
+  const listedRequest = driverRequestsList.data.requests.find((item) => item.request_id === requestId);
+  assert.ok(listedRequest);
+  assert.equal(listedRequest.exact_pickup, null);
+  const adminRequestsList = await call("GET", "/api/requests", { token: admin.token });
+  assert.equal(adminRequestsList.data.requests.some((item) => item.request_id === requestId), false);
+
+  const forbiddenPickup = await call("PATCH", `/api/requests/${requestId}/pickup`, {
+    token: driver.token,
+    body: { exact_pickup_name: "Cazenga" },
+  });
+  assert.equal(forbiddenPickup.status, 403);
+  const exactSet = await call("PATCH", `/api/requests/${requestId}/pickup`, {
+    token: passenger.token,
+    body: { exact_pickup_name: "Longe" },
+  });
+  assert.equal(exactSet.status, 200, JSON.stringify(exactSet.data));
+  assert.equal(exactSet.data.request.exact_pickup.name, "Longe");
+
+  // Drivers never see the exact pickup point before accepting an offer.
+  const driverStateAfterExact = await call("GET", "/api/state", { token: driver.token });
+  assert.equal(
+    driverStateAfterExact.data.requests.find((item) => item.request_id === requestId).exact_pickup,
+    null,
+  );
+  const passengerStateAfterExact = await call("GET", "/api/state", { token: passenger.token });
+  assert.equal(
+    passengerStateAfterExact.data.requests.find((item) => item.request_id === requestId).exact_pickup.name,
+    "Longe",
+  );
+
+  // --- Matching: compatible official route vs. stricter cloned route ---
+  const passengerMatches = await call("GET", "/api/requests/matches", { token: passenger.token });
+  assert.equal(passengerMatches.status, 403);
+  assert.equal(passengerMatches.data.code, "driver_not_verified");
+
+  const matches = await call("GET", "/api/requests/matches", { token: driver.token });
+  assert.equal(matches.status, 200, JSON.stringify(matches.data));
+  const officialMatch = matches.data.matches.find(
+    (match) => match.request_id === requestId && match.ride_id === officialRideId,
+  );
+  assert.ok(officialMatch);
+  assert.equal(officialMatch.compatible, true);
+  assert.equal(officialMatch.detour_min, 7);
+  assert.equal(officialMatch.detour_km, 3);
+  assert.equal(officialMatch.max_detour_min, 10);
+  const cloneMatch = matches.data.matches.find(
+    (match) => match.request_id === requestId && match.ride_id === cloneRideId,
+  );
+  assert.ok(cloneMatch);
+  assert.equal(cloneMatch.compatible, false);
+  assert.equal(cloneMatch.reason, "detour_time");
+  assert.equal(cloneMatch.max_detour_min, 5);
+  assert.equal(matches.data.matches[0].compatible, true);
+
+  // --- Offers: detour limit, fixed value, counter-proposal, withdraw/decline ---
+  const offerTooFar = await call("POST", `/api/requests/${requestId}/offers`, {
+    token: driver.token,
+    body: { ride_id: cloneRideId },
+  });
+  assert.equal(offerTooFar.status, 422);
+  assert.equal(offerTooFar.data.code, "detour_exceeded");
+
+  const firstOffer = await call("POST", `/api/requests/${requestId}/offers`, {
+    token: driver.token,
+    body: { ride_id: officialRideId },
+  });
+  assert.equal(firstOffer.status, 201, JSON.stringify(firstOffer.data));
+  assert.equal(firstOffer.data.offer.price_kz, 1200);
+  assert.equal(firstOffer.data.offer.pickup.name, "Estalagem");
+  assert.equal(firstOffer.data.offer.detour_min, 7);
+  assert.equal(firstOffer.data.offer.detour_km, 3);
+  const firstOfferId = firstOffer.data.offer_id;
+
+  const counterOffer = await call("POST", `/api/requests/${requestId}/offers`, {
+    token: driver.token,
+    body: { ride_id: officialRideId, pickup_name: "Estalagem", price_kz: 1450 },
+  });
+  assert.equal(counterOffer.status, 201, JSON.stringify(counterOffer.data));
+  const counterOfferId = counterOffer.data.offer_id;
+  assert.equal(counterOffer.data.offer.price_kz, 1450);
+  assert.equal(counterOffer.data.offer.pickup.name, "Estalagem");
+
+  let passengerState = await call("GET", "/api/state", { token: passenger.token });
+  assert.equal(passengerState.data.offers.find((offer) => offer.offer_id === firstOfferId).status, "withdrawn");
+  assert.equal(passengerState.data.offers.find((offer) => offer.offer_id === counterOfferId).status, "pending");
+
+  // Accepting requires an exact pickup point and recalculates the detour before booking.
+  const acceptNoExact = await call("POST", `/api/offers/${counterOfferId}/accept`, {
+    token: passenger.token,
+    body: { payment_method: "cash" },
+  });
+  // The persisted exact point is "Longe", which busts the detour limit.
+  assert.equal(acceptNoExact.status, 422);
+  assert.equal(acceptNoExact.data.code, "detour_exceeded");
+
+  const acceptWrongUser = await call("POST", `/api/offers/${counterOfferId}/accept`, {
+    token: driver.token,
+    body: { payment_method: "cash", exact_pickup_name: "Cazenga" },
+  });
+  assert.equal(acceptWrongUser.status, 403);
+
+  const accept = await call("POST", `/api/offers/${counterOfferId}/accept`, {
+    token: passenger.token,
+    body: { payment_method: "cash", exact_pickup_name: "Cazenga" },
+  });
+  assert.equal(accept.status, 201, JSON.stringify(accept.data));
+  assert.equal(accept.data.total_price_kz, 1450);
+  assert.equal(accept.data.request_id, requestId);
+  assert.equal(accept.data.offer_id, counterOfferId);
+  const bookingId = accept.data.booking_id;
+  const threadId = accept.data.thread_id;
+
+  passengerState = await call("GET", "/api/state", { token: passenger.token });
+  const acceptedRequest = passengerState.data.requests.find((item) => item.request_id === requestId);
+  assert.equal(acceptedRequest.status, "accepted");
+  assert.equal(acceptedRequest.exact_pickup.name, "Cazenga");
+  const acceptedOffer = passengerState.data.offers.find((offer) => offer.offer_id === counterOfferId);
+  assert.equal(acceptedOffer.status, "accepted");
+  const booking = passengerState.data.bookings.find((item) => item.booking_id === bookingId);
+  assert.equal(booking.status, "confirmed");
+  assert.equal(booking.seats_booked, 1);
+  assert.equal(booking.total_price_kz, 1450);
+  assert.equal(booking.request_id, requestId);
+  assert.equal(booking.offer_id, counterOfferId);
+  assert.equal(booking.pickup_name, "Cazenga");
+  const payment = passengerState.data.payments.find((item) => item.booking_id === bookingId);
+  assert.equal(payment.amount_kz, 1450);
+  assert.equal(payment.method, "cash");
+  assert.equal(payment.status, "pending");
+  const thread = passengerState.data.threads.find((item) => item.thread_id === threadId);
+  assert.equal(thread.status, "active");
+  const systemMessage = passengerState.data.messages.find((message) => message.thread_id === threadId);
+  assert.equal(systemMessage.type, "system");
+  assert.match(systemMessage.body, /Cazenga/);
+  const officialRideAfterAccept = passengerState.data.rides.find((ride) => ride.ride_id === officialRideId);
+  assert.equal(officialRideAfterAccept.status, "active");
+  assert.equal(officialRideAfterAccept.seats_available, 1);
+  // Public ride view keeps only the approximate zone, never the exact pickup address.
+  assert.equal(officialRideAfterAccept.passengers_public[0].pickup_zone, "Estalagem");
+
+  const driverStateAfterAccept = await call("GET", "/api/state", { token: driver.token });
+  const acceptedDriverRequest = driverStateAfterAccept.data.requests.find((item) => item.request_id === requestId);
+  assert.equal(acceptedDriverRequest.exact_pickup.name, "Cazenga");
+  assert.equal(
+    driverStateAfterAccept.data.rides.find((ride) => ride.ride_id === officialRideId).passengers_public[0].pickup_zone,
+    "Estalagem",
+  );
+
+  // --- Booking cancel restores the request and withdraws the accepted offer ---
+  const cancelBooking = await call("POST", `/api/bookings/${bookingId}/cancel`, { token: passenger.token });
+  assert.equal(cancelBooking.status, 200, JSON.stringify(cancelBooking.data));
+  passengerState = await call("GET", "/api/state", { token: passenger.token });
+  assert.equal(passengerState.data.requests.find((item) => item.request_id === requestId).status, "open");
+  assert.equal(passengerState.data.offers.find((offer) => offer.offer_id === counterOfferId).status, "withdrawn");
+  assert.equal(passengerState.data.rides.find((ride) => ride.ride_id === officialRideId).seats_available, 2);
+
+  // --- Decline and withdraw offer endpoints ---
+  const offerForDecline = await call("POST", `/api/requests/${requestId}/offers`, {
+    token: driver.token,
+    body: { ride_id: officialRideId, pickup_name: "Estalagem", price_kz: 1250 },
+  });
+  assert.equal(offerForDecline.status, 201, JSON.stringify(offerForDecline.data));
+  const decline = await call("POST", `/api/offers/${offerForDecline.data.offer_id}/decline`, {
+    token: passenger.token,
+  });
+  assert.equal(decline.status, 200, JSON.stringify(decline.data));
+  const offerForWithdraw = await call("POST", `/api/requests/${requestId}/offers`, {
+    token: driver.token,
+    body: { ride_id: officialRideId, pickup_name: "Estalagem", price_kz: 1250 },
+  });
+  assert.equal(offerForWithdraw.status, 201, JSON.stringify(offerForWithdraw.data));
+  const withdraw = await call("POST", `/api/offers/${offerForWithdraw.data.offer_id}/withdraw`, {
+    token: driver.token,
+  });
+  assert.equal(withdraw.status, 200, JSON.stringify(withdraw.data));
+  passengerState = await call("GET", "/api/state", { token: passenger.token });
+  assert.equal(
+    passengerState.data.offers.find((offer) => offer.offer_id === offerForDecline.data.offer_id).status,
+    "declined",
+  );
+  assert.equal(
+    passengerState.data.offers.find((offer) => offer.offer_id === offerForWithdraw.data.offer_id).status,
+    "withdrawn",
+  );
+
+  // --- Accept again, add a second request/offer, then driver cancels the ride ---
+  const secondAcceptOffer = await call("POST", `/api/requests/${requestId}/offers`, {
+    token: driver.token,
+    body: { ride_id: officialRideId, pickup_name: "Estalagem", price_kz: 1400 },
+  });
+  assert.equal(secondAcceptOffer.status, 201, JSON.stringify(secondAcceptOffer.data));
+  const secondAccept = await call("POST", `/api/offers/${secondAcceptOffer.data.offer_id}/accept`, {
+    token: passenger.token,
+    body: { payment_method: "transfer" },
+  });
+  assert.equal(secondAccept.status, 201, JSON.stringify(secondAccept.data));
+  const secondBookingId = secondAccept.data.booking_id;
+
+  const requestB = await call("POST", "/api/requests", {
+    token: passenger.token,
+    body: {
+      origin_name: "Estalagem",
+      destination_name: "Mutamba",
+      date: futureDateLabel(2),
+      time: "08:45",
+      seats: 1,
+      offered_price_kz: 1000,
+    },
+  });
+  assert.equal(requestB.status, 201, JSON.stringify(requestB.data));
+  const offerOnB = await call("POST", `/api/requests/${requestB.data.request_id}/offers`, {
+    token: driver.token,
+    body: { ride_id: officialRideId, pickup_name: "Estalagem", price_kz: 1100 },
+  });
+  assert.equal(offerOnB.status, 201, JSON.stringify(offerOnB.data));
+
+  const cancelRide = await call("POST", `/api/rides/${officialRideId}/cancel`, { token: driver.token });
+  assert.equal(cancelRide.status, 200, JSON.stringify(cancelRide.data));
+  passengerState = await call("GET", "/api/state", { token: passenger.token });
+  assert.equal(passengerState.data.rides.find((ride) => ride.ride_id === officialRideId).status, "cancelled");
+  assert.equal(passengerState.data.bookings.find((item) => item.booking_id === secondBookingId).status, "cancelled");
+  assert.equal(passengerState.data.requests.find((item) => item.request_id === requestId).status, "open");
+  assert.equal(passengerState.data.requests.find((item) => item.request_id === requestB.data.request_id).status, "open");
+  assert.equal(
+    passengerState.data.offers.find((offer) => offer.offer_id === secondAcceptOffer.data.offer_id).status,
+    "withdrawn",
+  );
+  assert.equal(
+    passengerState.data.offers.find((offer) => offer.offer_id === offerOnB.data.offer_id).status,
+    "declined",
+  );
+
+  // --- Passenger cancels an open request and declines its pending offers ---
+  const requestC = await call("POST", "/api/requests", {
+    token: passenger.token,
+    body: {
+      origin_name: "Estalagem",
+      destination_name: "Mutamba",
+      date: futureDateLabel(2),
+      time: "09:30",
+      seats: 1,
+      offered_price_kz: 1000,
+    },
+  });
+  assert.equal(requestC.status, 201, JSON.stringify(requestC.data));
+  const offerOnC = await call("POST", `/api/requests/${requestC.data.request_id}/offers`, {
+    token: driver.token,
+    body: { ride_id: cloneRideId, pickup_name: "Estalagem" },
+  });
+  // clone route max detour is 5 -> 7 min detour is rejected.
+  assert.equal(offerOnC.status, 422);
+  assert.equal(offerOnC.data.code, "detour_exceeded");
+  const cancelRequest = await call("POST", `/api/requests/${requestC.data.request_id}/cancel`, {
+    token: passenger.token,
+  });
+  assert.equal(cancelRequest.status, 200, JSON.stringify(cancelRequest.data));
+  passengerState = await call("GET", "/api/state", { token: passenger.token });
+  assert.equal(passengerState.data.requests.find((item) => item.request_id === requestC.data.request_id).status, "cancelled");
+
+  // --- Inline multi-stop route with public visibility ---
+  const inlineRide = await call("POST", "/api/rides", {
+    token: driver.token,
+    body: {
+      origin_name: "Viana",
+      destination_name: "Mutamba",
+      stops: ["Cazenga", "Estalagem"],
+      route_visibility: "public",
+      max_detour_min: 5,
+      date: futureDateLabel(3),
+      time: "11:00",
+      seats: 1,
+      price_kz: 1000,
+    },
+  });
+  assert.equal(inlineRide.status, 201, JSON.stringify(inlineRide.data));
+  const routesAfterInline = await call("GET", "/api/routes", { token: driver.token });
+  const inlineRoute = routesAfterInline.data.routes.find((route) => route.route_id === inlineRide.data.route_id);
+  assert.ok(inlineRoute);
+  assert.equal(inlineRoute.kind, "driver");
+  assert.equal(inlineRoute.visibility, "public");
+  assert.equal(inlineRoute.max_detour_min, 5);
+  assert.deepEqual(
+    inlineRoute.stops.map((stop) => [stop.name, stop.order]),
+    [["Cazenga", 1], ["Estalagem", 2]],
+  );
+  assert.equal(inlineRoute.provider, "ors");
+  assert.ok(inlineRoute.waypoints_hash);
 });

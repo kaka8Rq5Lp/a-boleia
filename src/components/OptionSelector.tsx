@@ -2,13 +2,13 @@ import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { theme } from "../theme";
 
-export interface SelectorOption<T extends string> {
+export interface SelectorOption<T extends string | number> {
   value: T;
   label: string;
   description?: string;
 }
 
-export interface OptionSelectorProps<T extends string> {
+export interface OptionSelectorProps<T extends string | number> {
   options: SelectorOption<T>[];
   value: T | null;
   onChange: (value: T) => void;
@@ -16,7 +16,7 @@ export interface OptionSelectorProps<T extends string> {
 }
 
 /** Accessible single-choice chips/cards used for gender, role and verification level. */
-export function OptionSelector<T extends string>({
+export function OptionSelector<T extends string | number>({
   options,
   value,
   onChange,

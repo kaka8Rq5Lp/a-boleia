@@ -26,6 +26,7 @@ import { EmptyState } from "./src/components/EmptyState";
 import { PrimaryButton } from "./src/components/PrimaryButton";
 import {
   canAccessBookingThread,
+  canBookRide,
   canPublishRide,
   MIN_RIDE_PRICE_KZ,
   PRICE_ROUNDING_STEP_KZ,
@@ -42,8 +43,11 @@ import {
   type PopularRoute,
   type PublicProfile,
   type Rating,
+  type RequestOffer,
   type Ride,
   type Route,
+  type RouteVisibility,
+  type TripRequest,
   type User,
   type VerificationLevel,
 } from "./src/domain/carpooling";
@@ -56,7 +60,7 @@ import {
   parseTimeLabel,
 } from "./src/format";
 import { rejectionReasonLabel } from "./src/labels";
-import { AdminScreen } from "./src/screens/AdminScreen";
+import { AdminScreen, type OfficialRouteInput } from "./src/screens/AdminScreen";
 import { AuthScreen } from "./src/screens/AuthScreen";
 import { ChatListScreen } from "./src/screens/ChatListScreen";
 import { ChatScreen } from "./src/screens/ChatScreen";
@@ -65,8 +69,14 @@ import { HomeScreen, type SearchFilters } from "./src/screens/HomeScreen";
 import { MyRidesScreen, type MyRidesTab } from "./src/screens/MyRidesScreen";
 import { OnboardingScreen, type OnboardingProfileInput } from "./src/screens/OnboardingScreen";
 import { ProfileScreen } from "./src/screens/ProfileScreen";
-import { PublishRideScreen, type PublishRideInput } from "./src/screens/PublishRideScreen";
+import { PublishRequestScreen, type PublishRequestInput } from "./src/screens/PublishRequestScreen";
+import {
+  PublishRideScreen,
+  type CreateRouteInput,
+  type PublishRideInput,
+} from "./src/screens/PublishRideScreen";
 import { RateScreen } from "./src/screens/RateScreen";
+import { RequestsScreen, type RequestsTab } from "./src/screens/RequestsScreen";
 import { RideDetailScreen } from "./src/screens/RideDetailScreen";
 import { SearchResultsScreen } from "./src/screens/SearchResultsScreen";
 import { VerificationScreen, type VerificationPayload } from "./src/screens/VerificationScreen";
@@ -84,6 +94,8 @@ type Overlay =
   | { kind: "edit_profile" }
   | { kind: "verification"; defaultLevel?: VerificationLevel }
   | { kind: "admin" }
+  | { kind: "publish_request" }
+  | { kind: "requests"; initialTab?: RequestsTab }
   | { kind: "rate"; rideId: string; rateeId: string; title: string; subtitle: string };
 
 interface PublishBlock {
@@ -111,6 +123,8 @@ const EMPTY_PROFILES: Record<string, PublicProfile> = {};
 const EMPTY_POPULAR: PopularRoute[] = [];
 const EMPTY_PENDING: PendingVerification[] = [];
 const EMPTY_DEVICE_LOCATIONS: DeviceLocation[] = [];
+const EMPTY_REQUESTS: TripRequest[] = [];
+const EMPTY_OFFERS: RequestOffer[] = [];
 const ANDROID_INSTALL_PROMPT_DISMISSED_UNTIL_KEY = "a_boleia_android_install_prompt_dismissed_until";
 const ANDROID_INSTALL_PROMPT_SESSION_KEY = "a_boleia_android_install_prompt_shown";
 const ANDROID_INSTALL_PROMPT_DISMISS_MS = 24 * 60 * 60 * 1000;
@@ -399,6 +413,11 @@ export default function App() {
   const pendingVerifications = snapshot?.pending_verifications ?? EMPTY_PENDING;
   const vehicle = snapshot?.vehicle ?? null;
   const deviceLocations = snapshot?.device_locations ?? EMPTY_DEVICE_LOCATIONS;
+  const tripRequests = snapshot?.requests ?? EMPTY_REQUESTS;
+  const requestOffers = snapshot?.offers ?? EMPTY_OFFERS;
+  const adminRoutes = snapshot?.admin_routes ?? EMPTY_ROUTES;
+  const canDrive = Boolean(me && canPublishRide(me));
+  const canBook = Boolean(me && canBookRide(me));
 
   const locationSharing = useLocationSharing({
     rides,
@@ -481,8 +500,31 @@ export default function App() {
         if (ride.seats_available < seatsNeeded) return false;
         const route = routesById.get(ride.route_id);
         if (!route) return false;
-        if (originQuery && !normalizeText(route.origin.name).includes(originQuery)) return false;
-        if (destinationQuery && !normalizeText(route.destination.name).includes(destinationQuery)) return false;
+        // Origin may match the route origin or any stop; destination may match any stop or
+        // the route destination, but the route order must be respected (origin before destination).
+        const orderedStops = [...route.stops].sort((a, b) => a.order - b.order);
+        const routePoints = [route.origin, ...orderedStops, route.destination];
+        if (originQuery || destinationQuery) {
+          const originMatches = originQuery
+            ? routePoints
+                .map((point, index) => (index < routePoints.length - 1 && normalizeText(point.name).includes(originQuery) ? index : -1))
+                .filter((index) => index >= 0)
+            : [];
+          const destinationMatches = destinationQuery
+            ? routePoints
+                .map((point, index) => (index > 0 && normalizeText(point.name).includes(destinationQuery) ? index : -1))
+                .filter((index) => index >= 0)
+            : [];
+          if (originQuery && originMatches.length === 0) return false;
+          if (destinationQuery && destinationMatches.length === 0) return false;
+          if (
+            originQuery &&
+            destinationQuery &&
+            !originMatches.some((originIndex) => destinationMatches.some((destinationIndex) => destinationIndex > originIndex))
+          ) {
+            return false;
+          }
+        }
         if (dateKey && angolaDateKey(ride.departure_at) !== dateKey) return false;
         if (timeFrom && formatDepartureTime(ride.departure_at) < timeFrom) return false;
         return true;
@@ -767,19 +809,23 @@ export default function App() {
     if (!me) return "Sessão indisponível. Entra novamente.";
     if (!canPublishRide(me)) return "A tua conta precisa de verificação de motorista aprovada para publicar.";
     if (!vehicle) return "Regista o teu veículo na verificação de motorista antes de publicar.";
+    const routeId = input.routeId?.trim() ?? "";
     const originName = input.originName.trim();
     const destinationName = input.destinationName.trim();
-    const stopName = input.stopName?.trim() ?? "";
-    if (!originName || !destinationName) return "Indica a origem e o destino da rota.";
-    if (normalizeText(originName) === normalizeText(destinationName)) {
-      return "A origem e o destino têm de ser diferentes.";
-    }
-    if (
-      stopName &&
-      (normalizeText(stopName) === normalizeText(originName) ||
-        normalizeText(stopName) === normalizeText(destinationName))
-    ) {
-      return "A paragem tem de ser diferente da origem e do destino.";
+    const stops = input.stops.map((stop) => stop.trim()).filter(Boolean);
+    if (stops.length > 10) return "Uma rota pode ter no máximo 10 paragens.";
+    if (!routeId) {
+      if (!originName || !destinationName) return "Indica a origem e o destino da rota.";
+      if (normalizeText(originName) === normalizeText(destinationName)) {
+        return "A origem e o destino têm de ser diferentes.";
+      }
+      if ([originName, destinationName, ...stops].some((name) => name.length > 80)) {
+        return "Os nomes dos locais não podem ter mais de 80 caracteres.";
+      }
+      const normalizedNames = [originName, ...stops, destinationName].map((name) => normalizeText(name));
+      if (new Set(normalizedNames).size !== normalizedNames.length) {
+        return "As paragens têm de ser diferentes entre si, da origem e do destino.";
+      }
     }
     if (!Number.isInteger(input.seats) || input.seats < 1 || input.seats > vehicle.seats_total) {
       return `Podes oferecer entre 1 e ${vehicle.seats_total} lugares.`;
@@ -796,9 +842,15 @@ export default function App() {
     if (Date.parse(departureAt) <= Date.now()) return "A hora de partida tem de estar no futuro.";
     try {
       await api.post<{ ride_id: string }>("/api/rides", {
-        origin_name: originName,
-        destination_name: destinationName,
-        ...(stopName ? { stop_name: stopName } : {}),
+        ...(routeId
+          ? { route_id: routeId }
+          : {
+              origin_name: originName,
+              destination_name: destinationName,
+              stops,
+              visibility: input.routeVisibility,
+            }),
+        max_detour_min: input.maxDetourMin,
         date: input.date,
         time: normalizedTime,
         seats: input.seats,
@@ -806,6 +858,7 @@ export default function App() {
         allows_luggage: input.allowsLuggage,
         women_only: input.womenOnly,
         recurring: input.recurring,
+        ...(input.recurring ? { weekdays: ["mon", "tue", "wed", "thu", "fri"] } : {}),
         ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
       });
       await refreshState(true);
@@ -813,6 +866,222 @@ export default function App() {
       setTab("search");
       setStack([]);
       showToast("Boleia publicada com sucesso.");
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  };
+
+  const handleCreateRoute = async (
+    input: CreateRouteInput,
+  ): Promise<{ routeId: string | null; error: string | null }> => {
+    if (!me) return { routeId: null, error: "Sessão indisponível. Entra novamente." };
+    if (!canPublishRide(me)) {
+      return { routeId: null, error: "A tua conta precisa de verificação de motorista aprovada para criar rotas." };
+    }
+    try {
+      const result = await api.post<{ route_id: string }>("/api/routes", {
+        origin_name: input.originName.trim(),
+        destination_name: input.destinationName.trim(),
+        stops: input.stops.map((stop) => stop.trim()).filter(Boolean),
+        max_detour_min: input.maxDetourMin,
+        visibility: input.visibility,
+        departure_time: input.departureTime,
+        recurring: input.recurring,
+        ...(input.recurring ? { weekdays: ["mon", "tue", "wed", "thu", "fri"] } : {}),
+      });
+      await refreshState(true);
+      return { routeId: result.route_id, error: null };
+    } catch (err) {
+      return { routeId: null, error: errorMessage(err) };
+    }
+  };
+
+  const handleUpdateRouteVisibility = async (
+    routeId: string,
+    visibility: RouteVisibility,
+  ): Promise<string | null> => {
+    try {
+      await api.patch(`/api/routes/${routeId}`, { visibility });
+      await refreshState(true);
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  };
+
+  const handleCreateOfficialRoute = async (input: OfficialRouteInput): Promise<string | null> => {
+    if (!me || !snapshot?.is_admin) return "Apenas administradores podem criar rotas oficiais.";
+    try {
+      await api.post("/api/admin/routes/official", {
+        origin_name: input.originName.trim(),
+        destination_name: input.destinationName.trim(),
+        stops: input.stops.map((stop) => stop.trim()).filter(Boolean),
+        max_detour_min: input.maxDetourMin,
+        departure_time: input.departureTime,
+        recurring: input.recurring,
+        ...(input.recurring ? { weekdays: ["mon", "tue", "wed", "thu", "fri"] } : {}),
+      });
+      await refreshState(true);
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  };
+
+  const handlePromoteRoute = async (routeId: string): Promise<string | null> => {
+    if (!me || !snapshot?.is_admin) return "Apenas administradores podem promover rotas.";
+    try {
+      await api.post(`/api/admin/routes/${routeId}/promote`, {});
+      await refreshState(true);
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  };
+
+  const handleDemoteRoute = async (routeId: string): Promise<string | null> => {
+    if (!me || !snapshot?.is_admin) return "Apenas administradores podem alterar rotas oficiais.";
+    try {
+      await api.post(`/api/admin/routes/${routeId}/demote`, { visibility: "private" });
+      await refreshState(true);
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  };
+
+  const handlePublishRequest = async (input: PublishRequestInput): Promise<string | null> => {
+    if (!me) return "Sessão indisponível. Entra novamente.";
+    if (!canBookRide(me)) {
+      return "A tua conta precisa de verificação de passageiro aprovada para publicar pedidos.";
+    }
+    const originName = input.originName.trim();
+    const destinationName = input.destinationName.trim();
+    const exactPickupName = input.exactPickupName?.trim() ?? "";
+    if (!originName || !destinationName) return "Indica a zona aproximada de origem e o destino do pedido.";
+    if ([originName, destinationName, exactPickupName].some((name) => name.length > 80)) {
+      return "Os nomes dos locais não podem ter mais de 80 caracteres.";
+    }
+    if (normalizeText(originName) === normalizeText(destinationName)) {
+      return "A origem e o destino têm de ser diferentes.";
+    }
+    if (!Number.isInteger(input.seats) || input.seats < 1 || input.seats > 8) {
+      return "O pedido pode ser para entre 1 e 8 lugares.";
+    }
+    if (!Number.isInteger(input.offeredPriceKz) || input.offeredPriceKz < MIN_RIDE_PRICE_KZ) {
+      return `O valor oferecido tem de ser um número inteiro igual ou superior a ${MIN_RIDE_PRICE_KZ} Kz.`;
+    }
+    if (input.offeredPriceKz % PRICE_ROUNDING_STEP_KZ !== 0) {
+      return `O valor oferecido tem de ser um múltiplo de ${PRICE_ROUNDING_STEP_KZ} Kz.`;
+    }
+    const normalizedTime = parseTimeLabel(input.time);
+    const departureAt = buildDepartureIso(input.date, input.time);
+    if (!departureAt || !normalizedTime) return "Data ou hora inválida. Usa DD/MM/AAAA e HH:MM.";
+    if (Date.parse(departureAt) <= Date.now()) return "A hora de partida tem de estar no futuro.";
+    try {
+      await api.post("/api/requests", {
+        origin_name: originName,
+        destination_name: destinationName,
+        ...(exactPickupName ? { exact_pickup_name: exactPickupName } : {}),
+        date: input.date,
+        time: normalizedTime,
+        seats: input.seats,
+        offered_price_kz: input.offeredPriceKz,
+        max_detour_min: input.maxDetourMin,
+        ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
+      });
+      await refreshState(true);
+      setStack([{ kind: "requests", initialTab: "mine" }]);
+      showToast("Pedido publicado. Os motoristas verificados já o podem ver.");
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  };
+
+  const handleSetExactPickup = async (requestId: string, exactPickupName: string): Promise<string | null> => {
+    const name = exactPickupName.trim();
+    if (!name) return "Indica o ponto exato de recolha.";
+    if (name.length > 80) return "O nome do ponto de recolha não pode ter mais de 80 caracteres.";
+    try {
+      await api.post(`/api/requests/${requestId}/pickup`, { exact_pickup_name: name });
+      await refreshState(true);
+      showToast("Ponto exato confirmado.");
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  };
+
+  const handleCancelRequest = async (requestId: string): Promise<string | null> => {
+    try {
+      await api.post(`/api/requests/${requestId}/cancel`);
+      await refreshState(true);
+      showToast("Pedido cancelado.");
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  };
+
+  const handleAcceptOffer = async (
+    offerId: string,
+    method: PaymentMethod,
+    exactPickupName?: string,
+  ): Promise<string | null> => {
+    const exact = exactPickupName?.trim() ?? "";
+    try {
+      await api.post<{ booking_id: string; thread_id: string }>(`/api/offers/${offerId}/accept`, {
+        payment_method: method,
+        ...(exact ? { exact_pickup_name: exact } : {}),
+      });
+      await refreshState(true);
+      setStack([{ kind: "my_rides", initialTab: "passenger" }]);
+      showToast("Oferta aceite. Reserva confirmada e chat criado.");
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  };
+
+  const handleDeclineOffer = async (offerId: string): Promise<string | null> => {
+    try {
+      await api.post(`/api/offers/${offerId}/decline`);
+      await refreshState(true);
+      showToast("Oferta recusada.");
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  };
+
+  const handleWithdrawOffer = async (offerId: string): Promise<string | null> => {
+    try {
+      await api.post(`/api/offers/${offerId}/withdraw`);
+      await refreshState(true);
+      showToast("Oferta retirada.");
+      return null;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  };
+
+  const handleMakeOffer = async (
+    requestId: string,
+    rideId: string,
+    priceKz: number,
+    pickupName?: string,
+  ): Promise<string | null> => {
+    const pickup = pickupName?.trim() ?? "";
+    try {
+      await api.post(`/api/requests/${requestId}/offers`, {
+        ride_id: rideId,
+        price_kz: priceKz,
+        ...(pickup ? { pickup_name: pickup } : {}),
+      });
+      await refreshState(true);
+      showToast("Oferta enviada ao passageiro.");
       return null;
     } catch (err) {
       return errorMessage(err);
@@ -904,6 +1173,61 @@ export default function App() {
           "Precisas de verificação de motorista aprovada para publicar boleias. Envia o BI, uma selfie, a carta de condução e os documentos do veículo.",
         resolveBlockedLabel: "Submeter verificação",
         action: () => openRootOverlay({ kind: "verification", defaultLevel: "driver" }),
+      };
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Passenger trip request gating
+  // ---------------------------------------------------------------------------
+  let bookBlock: PublishBlock | null = null;
+  if (me && !canBookRide(me)) {
+    const v = me.verification;
+    const roleAllowsBook = me.role === "passenger" || me.role === "both";
+    if (!roleAllowsBook) {
+      bookBlock = {
+        reason:
+          "A tua conta está definida como motorista e o tipo de conta não pode ser alterado. Para publicares pedidos de viagem, cria uma nova conta de passageiro.",
+      };
+    } else if (v.status === "pending") {
+      bookBlock = {
+        reason:
+          "A tua verificação está em análise pela equipa A Boleia. Assim que for aprovada vais poder publicar pedidos de viagem.",
+        resolveBlockedLabel: "Ver perfil",
+        action: () => {
+          setStack([]);
+          setTab("profile");
+        },
+      };
+    } else if (v.status === "rejected") {
+      const reason = rejectionReasonLabel(v.rejection_reason);
+      bookBlock = {
+        reason: `A tua verificação foi rejeitada${reason ? `: ${reason.toLowerCase()}` : ""}. Corrige os documentos e submete novamente.`,
+        resolveBlockedLabel: "Corrigir verificação",
+        action: () => openRootOverlay({ kind: "verification", defaultLevel: v.level }),
+      };
+    } else if (v.status === "expired") {
+      bookBlock = {
+        reason: "A tua verificação expirou. Renova os documentos para voltares a publicar pedidos de viagem.",
+        resolveBlockedLabel: "Renovar verificação",
+        action: () => openRootOverlay({ kind: "verification", defaultLevel: v.level }),
+      };
+    } else if (v.status === "approved") {
+      bookBlock = {
+        reason:
+          "A tua verificação está aprovada, mas falta confirmar o telefone ou email, adicionar foto de perfil ou renovar a validade dos documentos.",
+        resolveBlockedLabel: "Ver perfil",
+        action: () => {
+          setStack([]);
+          setTab("profile");
+        },
+      };
+    } else {
+      bookBlock = {
+        reason:
+          "Precisas de verificação de passageiro aprovada para publicar pedidos de viagem. Envia o BI e uma selfie na verificação.",
+        resolveBlockedLabel: "Submeter verificação",
+        action: () => openRootOverlay({ kind: "verification", defaultLevel: "passenger" }),
       };
     }
   }
@@ -1088,8 +1412,52 @@ export default function App() {
         content = (
           <AdminScreen
             verifications={pendingVerifications}
+            routes={adminRoutes}
             onBack={popOverlay}
             onReview={handleReviewVerification}
+            onCreateOfficialRoute={handleCreateOfficialRoute}
+            onPromoteRoute={handlePromoteRoute}
+            onDemoteRoute={handleDemoteRoute}
+            onUpdateRouteVisibility={handleUpdateRouteVisibility}
+          />
+        );
+      } else if (top.kind === "publish_request") {
+        content = (
+          <PublishRequestScreen
+            onPublish={handlePublishRequest}
+            onBack={popOverlay}
+            blockedReason={bookBlock?.reason}
+            resolveBlockedLabel={bookBlock?.resolveBlockedLabel}
+            onResolveBlocked={bookBlock?.action}
+            initialOrigin={filters.origin}
+            initialDestination={filters.destination}
+            initialDate={filters.date}
+            initialTime={filters.time}
+            initialSeats={filters.seats}
+          />
+        );
+      } else if (top.kind === "requests") {
+        content = (
+          <RequestsScreen
+            currentUserId={currentUserId}
+            initialTab={top.initialTab}
+            requests={tripRequests}
+            offers={requestOffers}
+            rides={rides}
+            routesById={routesById}
+            canDrive={canDrive}
+            canBook={canBook}
+            bookBlockReason={bookBlock?.reason}
+            bookBlockLabel={bookBlock?.resolveBlockedLabel}
+            onResolveBookBlock={bookBlock?.action}
+            onBack={popOverlay}
+            onOpenPublishRequest={() => pushOverlay({ kind: "publish_request" })}
+            onSetExactPickup={handleSetExactPickup}
+            onCancelRequest={handleCancelRequest}
+            onAcceptOffer={handleAcceptOffer}
+            onDeclineOffer={handleDeclineOffer}
+            onWithdrawOffer={handleWithdrawOffer}
+            onMakeOffer={handleMakeOffer}
           />
         );
       } else {
@@ -1120,6 +1488,13 @@ export default function App() {
               onSelectPopular={handleSelectPopular}
               onOpenMyRides={() => openRootOverlay({ kind: "my_rides", initialTab: "passenger" })}
               onOpenChats={() => openRootOverlay({ kind: "chat_list" })}
+              onOpenPublishRequest={() => openRootOverlay({ kind: "publish_request" })}
+              onOpenRequests={(requestTab) =>
+                openRootOverlay({
+                  kind: "requests",
+                  initialTab: requestTab ?? (canBook ? "mine" : canDrive ? "feed" : "mine"),
+                })
+              }
               conversationsCount={accessibleThreadIds.size}
             />
           );
@@ -1137,6 +1512,7 @@ export default function App() {
                 setStack([]);
               }}
               onResetFilters={() => setFilters(defaultFilters())}
+              onPublishRequest={() => openRootOverlay({ kind: "publish_request" })}
             />
           );
           break;
@@ -1144,6 +1520,10 @@ export default function App() {
           content = (
             <PublishRideScreen
               onPublish={handlePublish}
+              onCreateRoute={handleCreateRoute}
+              onUpdateRouteVisibility={handleUpdateRouteVisibility}
+              routes={routes}
+              currentUserId={currentUserId}
               maxSeats={vehicle?.seats_total ?? 4}
               blockedReason={publishBlock?.reason}
               resolveBlockedLabel={publishBlock?.resolveBlockedLabel}

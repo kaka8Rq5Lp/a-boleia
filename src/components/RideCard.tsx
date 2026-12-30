@@ -34,6 +34,11 @@ export function RideCard({ ride, route, onPress, footer }: RideCardProps) {
           <Text style={styles.date}>{formatDepartureDate(ride.departure_at)}</Text>
         </View>
         <View style={styles.pills}>
+          {route.kind === "official" ? (
+            <View style={styles.officialPill}>
+              <Text style={styles.officialText}>Rota oficial</Text>
+            </View>
+          ) : null}
           {ride.women_only ? (
             <View style={styles.womenPill}>
               <Text style={styles.womenText}>Só mulheres</Text>
@@ -138,6 +143,13 @@ const styles = StyleSheet.create({
   time: { ...theme.typography.section, color: theme.colors.primaryDark },
   date: { ...theme.typography.small },
   pills: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end", gap: theme.spacing.xs },
+  officialPill: {
+    backgroundColor: theme.colors.accent,
+    borderRadius: theme.radius.pill,
+    paddingHorizontal: theme.spacing.sm,
+    paddingVertical: theme.spacing.xs,
+  },
+  officialText: { ...theme.typography.smallStrong, fontSize: 11, color: theme.colors.primaryDark },
   womenPill: {
     backgroundColor: theme.colors.accentSoft,
     borderRadius: theme.radius.pill,

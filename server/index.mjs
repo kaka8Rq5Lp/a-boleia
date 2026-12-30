@@ -29,6 +29,7 @@ const config = {
   easySendSmsSender: process.env.EASYSENDSMS_SENDER || "",
   nominatimUserAgent:
     process.env.NOMINATIM_USER_AGENT || "A Boleia/1.0 (https://aboleia.ao; suporte@aboleia.ao)",
+  orsApiKey: (process.env.ORS_API_KEY || "").trim(),
   otpSecret: process.env.OTP_SECRET || "",
 };
 
@@ -63,7 +64,17 @@ const email = createEmailSender({
   senderName: config.brevoEmailSenderName,
   log: console.log,
 });
-const geo = createOsmGeo({ db, userAgent: config.nominatimUserAgent });
+const geo = createOsmGeo({
+  db,
+  userAgent: config.nominatimUserAgent,
+  orsApiKey: config.orsApiKey,
+});
+
+if (!config.orsApiKey) {
+  console.warn(
+    "[config] ORS_API_KEY não definido: as rotas usam o OSRM público como fallback. Define ORS_API_KEY para usar o OpenRouteService.",
+  );
+}
 
 if (!email.configured) {
   console.warn(
